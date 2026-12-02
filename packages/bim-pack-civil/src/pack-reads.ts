@@ -10,8 +10,9 @@ import {
   type PackReadDef,
 } from "@permitzip/bim-pack/runtime";
 import { inletOverloadFindings, slopeFindings } from "./checks";
+import { unitSystemOf } from "@permitzip/bim-kernel";
 import { CIVIL_STORM_SERVICE } from "./ids";
-import { solveStormNetwork } from "./network";
+import { solveStormNetwork, stormOptionsIn } from "./network";
 import { GRADING_SURFACE_KIND, gradingSurfaceStats, readGradingSurfaces } from "./surfaces";
 
 /**
@@ -61,7 +62,7 @@ export const CIVIL_STORM_NETWORK_READ: PackReadDef = {
   id: "civil.storm_network",
   label: "Civil storm network (follow the water: structures, catchments, pipes, runoff & findings)",
   run(model: ModelState, input: unknown) {
-    const solved = solveStormNetwork(model.elements);
+    const solved = solveStormNetwork(model.elements, stormOptionsIn(unitSystemOf(model)));
     const findings = [...inletOverloadFindings(solved), ...slopeFindings(solved)];
     const structureNames = new Map(solved.site.structures.map((s) => [s.id, s.name] as const));
     const focusId = readOptionalId(input);
