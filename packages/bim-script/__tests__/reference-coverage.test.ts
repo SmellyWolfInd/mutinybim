@@ -1,6 +1,8 @@
 import {
+  branches,
   building,
   checks,
+  cost,
   documents,
   drafting,
   electrical,
@@ -27,7 +29,9 @@ const KIT_NAMESPACES: Readonly<Record<string, Record<string, unknown>>> = {
   documents: documents as unknown as Record<string, unknown>,
   drafting: drafting as unknown as Record<string, unknown>,
   checks: checks as unknown as Record<string, unknown>,
+  cost: cost as unknown as Record<string, unknown>,
   electrical: electrical as unknown as Record<string, unknown>,
+  branches: branches as unknown as Record<string, unknown>,
 };
 
 describe("bim-script reference auto-discovery coverage", () => {

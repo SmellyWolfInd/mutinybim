@@ -8,7 +8,7 @@ import { localBounds, partToWorld, resolveGeometry } from "../parts";
 import { placedGeometry, placedIntakePrimitives } from "../part-placed";
 import { mountedPositions } from "../part-mount";
 import { flexRings } from "../routing/flex";
-import { fittingBody, ringPoint, segmentRings, straightPiece, widthAxisFor, type Ring } from "../routing/fittings/geometry";
+import { fittingBody, openSectionTubes, ringPoint, segmentRings, straightPiece, widthAxisFor, type Ring } from "../routing/fittings/geometry";
 import { len3, p3, scale3, sub3, unit3 } from "../routing/geometry";
 import { drawnWidth } from "../routing/pipe/geometry";
 import { partViewCategory } from "../view-categories";
@@ -40,7 +40,8 @@ export interface Piece {
   readonly edge1: boolean;
 }
 
-export type SolidRole = "mep" | "architecture" | "equipment";
+const EQUIPMENT_CATEGORY = "equipment" as const;
+export type SolidRole = "mep" | "architecture" | typeof EQUIPMENT_CATEGORY;
 
 export interface ElementSolid {
   readonly owner: string;
@@ -131,7 +132,7 @@ export function elementSolid(model: ModelState, el: BimElement, floorMm: number)
   switch (el.kind) {
     case "run_segment": {
       const z = levelElevation(model, el.levelId);
-      const category: ViewCategory = el.domain === "duct" ? "duct" : "pipe";
+      const category: ViewCategory = el.domain === "duct" ? "duct" : el.domain === "profile" ? EQUIPMENT_CATEGORY : "pipe";
       if (el.flex) {
         const rings = flexRings(el).map((r) => ({ ...r, center: lift(r.center, z) }));
         const pieces: Piece[] = [];
@@ -153,24 +154,28 @@ export function elementSolid(model: ModelState, el: BimElement, floorMm: number)
         const f = l ? model.elements[l.elementId] : undefined;
         return f?.kind === "run_fitting" && f.family !== undefined;
       });
-      const piece = el.domain !== "conduit" && fromLibrary ? straightPiece(model.elements, el) : null;
+      const piece = fromLibrary ? straightPiece(model.elements, el) : null;
       const s = piece ? lift(piece.start, z) : a;
       const e = piece ? lift(piece.end, z) : b;
       // A riser is turned the way the elbows into it turn it.
       const rings = el.domain === "duct" ? segmentRings(model.elements, el) : null;
       const end0 = rings ? { ...rings.start, center: s } : sizeRing(s, along, el.size);
       const end1 = rings ? { ...rings.end, center: e } : sizeRing(e, along, el.size);
-      const pieces = piece && piece.lengthMm <= 0 ? [] : [loft(end0, end1, true, true)];
+      const pieces = piece && piece.lengthMm <= 0 ? []
+        : el.domain === "profile" && el.size.shape === "rect" && el.size.openWallMm !== undefined
+          ? openSectionTubes([{ rings: [end0, end1], faceted: true }], el.size).flatMap(({ rings: [from, to] }) =>
+            from && to ? [loft(from, to, true, true)] : [])
+          : [loft(end0, end1, true, true)];
       return { owner: el.id, category, role: "mep", pieces, centerline: [[a, b]], sizeMm: sizeWidth(el.size) };
     }
     case "run_fitting": {
       const z = levelElevation(model, el.levelId);
-      const category: ViewCategory = el.domain === "duct" ? "duct_fitting" : "pipe";
+      const category: ViewCategory = el.domain === "duct" ? "duct_fitting" : el.domain === "profile" ? EQUIPMENT_CATEGORY : "pipe";
       const center = lift(el.position, z);
       const centerline = el.ports.map((port) => [lift(port.position, z), center] as const);
       const size = el.ports[0]?.size;
       const pieces: Piece[] = [];
-      if (el.domain !== "conduit" && el.family !== undefined) {
+      if (el.family !== undefined) {
         for (const tube of fittingBody(model.elements, el).tubes) {
           const rings = tube.rings.map((r) => ({ ...r, center: lift(r.center, z) }));
           for (let i = 0; i + 1 < rings.length; i++) {
@@ -196,8 +201,8 @@ export function elementSolid(model: ModelState, el: BimElement, floorMm: number)
       const type = model.elements[el.typeId];
       if (type?.kind !== "part_type") return null;
       const z = levelElevation(model, el.levelId) + el.offsetMm;
-      const drawnAs = PART_CATEGORY[type.definition.category] ?? "equipment";
-      const role: SolidRole = drawnAs === "air_terminal" || drawnAs === "equipment" ? "equipment" : "mep";
+      const drawnAs = PART_CATEGORY[type.definition.category] ?? EQUIPMENT_CATEGORY;
+      const role: SolidRole = drawnAs === "air_terminal" || drawnAs === EQUIPMENT_CATEGORY ? EQUIPMENT_CATEGORY : "mep";
       const category = partViewCategory(model, el) ?? drawnAs;
       // A curb is real: drawn from the host up to the base under the part's footprint, so 3D, sections and elevations show what it stands on.
       const curb: Piece[] = [];
@@ -322,10 +327,22 @@ export function elementSolid(model: ModelState, el: BimElement, floorMm: number)
   }
 }
 
-/** A row's solid shape as pieces: a run lofted end to end, a prism as one box piece. */
+/** A row's solid shape as pieces: a run lofted end to end, a prism as one box piece, or an indexed world triangle mesh. */
 function solidOfShape(owner: string, shape: KindSolidShape): ElementSolid | null {
   if (shape.form === "prism") return { owner, category: shape.category, role: shape.role, pieces: [prism(shape.outline, shape.z0, shape.z1)] };
   if (shape.form === "prisms") return { owner, category: shape.category, role: shape.role, pieces: shape.blocks.map((b) => prism(b.outline, b.z0, b.z1, b.tilt0, b.tilt1)) };
+  if (shape.form === "mesh") {
+    const vertexCount = Math.floor(shape.positionsMm.length / 3);
+    const triCount = Math.floor(shape.indices.length / 3);
+    if (vertexCount < 3 || triCount < 1) return null;
+    const posLen = vertexCount * 3;
+    const idxLen = triCount * 3;
+    const positions = new Float64Array(posLen);
+    for (let i = 0; i < posLen; i++) positions[i] = shape.positionsMm[i] ?? 0;
+    const indices = new Uint32Array(idxLen);
+    for (let i = 0; i < idxLen; i++) indices[i] = shape.indices[i] ?? 0;
+    return { owner, category: shape.category, role: shape.role, pieces: [], mesh: { positions, indices, edges: meshEdges(positions, indices) } };
+  }
   const along = sub3(shape.b, shape.a);
   if (len3(along) < 1e-6) return null;
   return { owner, category: shape.category, role: shape.role, pieces: [loft(sizeRing(shape.a, along, shape.size), sizeRing(shape.b, along, shape.size), true, true)], centerline: [[shape.a, shape.b]], sizeMm: shape.sizeMm };
@@ -336,8 +353,15 @@ function solidOfParts(owner: string, parts: readonly ClassSolidPart[]): ElementS
   const first = parts[0];
   if (!first) return null;
   const pieces: Piece[] = [];
-  for (const part of parts) pieces.push(...(solidOfShape(owner, part.shape)?.pieces ?? []));
-  return pieces.length > 0 ? { owner, category: first.shape.category, role: first.shape.role, pieces } : null;
+  let mesh: WorldMesh | undefined;
+  for (const part of parts) {
+    const s = solidOfShape(owner, part.shape);
+    if (!s) continue;
+    pieces.push(...s.pieces);
+    if (s.mesh && !mesh) mesh = s.mesh;
+  }
+  if (pieces.length === 0 && !mesh) return null;
+  return { owner, category: first.shape.category, role: first.shape.role, pieces, ...(mesh ? { mesh } : {}) };
 }
 
 /**

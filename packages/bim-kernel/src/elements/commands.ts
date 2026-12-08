@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { finish, guard, refuse, type ExecuteResult } from "../command-core";
-import { lengthText, unitSystemOf } from "../display-units";
+import { fineLengthText, lengthText, unitSystemOf } from "../display-units";
 import { roundVec } from "../geometry";
 import { activeClassRegistry } from "../registry";
 import { builtinRegistry } from "../registry/builtin";
@@ -8,6 +8,8 @@ import { recognizes } from "../registry/recognition";
 import { kindRowOf } from "../kinds/rows";
 import { withPackParameters } from "../fields/pack-parameters";
 import { PACK_PARAMETER_KEY, PARAM_TEXT_DEFAULT_MAX, PARAM_TEXT_LONG_MAX, PARTS_LONG_TEXT_VALUES_FEATURE, PARTS_PACK_VALUES_FEATURE } from "../parts";
+import { KEYNOTE_FIELD } from "../annotation/keynotes";
+import { applyTextReplaces, textReplaceOpsSchema } from "../annotation/text-patch";
 import "../part-model/unit-gate";
 import "./discipline-gate";
 import "./class-refresh";
@@ -131,8 +133,10 @@ export const elementCommandSchemas = strictCommands([
   z.object({
     type: z.literal("set_element_values"),
     elementIds: z.array(idSchema).min(1).max(MAX_IDS),
-    /** By parameter key; null removes the value. */
-    values: z.record(paramKey, paramValue.nullable()).refine((v) => Object.keys(v).length > 0 && Object.keys(v).length <= 80, { message: "between 1 and 80 values" }),
+    /** By parameter key; null removes the value. Optional when `textReplace` is given. */
+    values: z.record(paramKey, paramValue.nullable()).refine((v) => Object.keys(v).length <= 80, { message: "at most 80 values" }).optional(),
+    /** Targeted find-and-replace on existing string parameter values without resending them whole. */
+    textReplace: z.record(paramKey, textReplaceOpsSchema).refine((v) => Object.keys(v).length <= 80, { message: "at most 80 textReplace entries" }).optional(),
   }),
   z.object({
     type: z.literal("set_element_placement"),
@@ -247,6 +251,11 @@ function valuesTarget(reader: TrackedReader, id: string): CoreElement | Classifi
  * definition; written only to peers advertising `parts:pack_values`.
  */
 function packPartValueRefusal(model: ModelState, part: PartInstance, key: string, value: ParamValue | null): string | null {
+  if (key === KEYNOTE_FIELD) {
+    if (value === null) return null;
+    if (typeof value !== "string") return "Keynote must be text";
+    return value.length <= 24 ? null : "Keynote must be at most 24 characters";
+  }
   if (!PACK_PARAMETER_KEY.test(key)) return `${key} is a parameter of ${elementName(part)}'s type; set it with set_parameters`;
   const registry = withPackParameters(builtinRegistry());
   const classes = part.classId !== undefined ? [part.classId] : registry.listClasses().filter((c) => recognizes(c, part, model.elements)).map((c) => c.id);
@@ -602,6 +611,13 @@ export function executeElementCommand(model: ModelState, command: ElementCommand
         break;
       }
       case "set_element_values": {
+        const rawValues = command.values ?? {};
+        const textReplace = command.textReplace ?? {};
+        const totalKeys = Object.keys(rawValues).length + Object.keys(textReplace).length;
+        if (totalKeys === 0 || totalKeys > 80) refuse("invalid_value", "Give between 1 and 80 values or textReplace entries.");
+        for (const k of Object.keys(textReplace)) {
+          if (k in rawValues) refuse("invalid_value", `Pass either values.${k} or textReplace.${k}, not both.`);
+        }
         const targets = ids.map((id) => {
           const found = reader.find(asElementId(id));
           if (found && (found.kind === "ceiling" || !isCoreElement(found) && !isClassifiedElement(found) && found.kind.includes("."))) {
@@ -609,18 +625,31 @@ export function executeElementCommand(model: ModelState, command: ElementCommand
           }
           return valuesTarget(reader, id);
         });
+        const resolveChangesFor = (el: BimElement, existingValues: Readonly<Record<string, ParamValue>>): Record<string, ParamValue | null> => {
+          const merged: Record<string, ParamValue | null> = { ...rawValues };
+          for (const [k, ops] of Object.entries(textReplace)) {
+            const cur = existingValues[k];
+            if (typeof cur !== "string") {
+              refuse("invalid_value", `${el.id} has no text value for "${k}" to patch.`, [el.id]);
+            }
+            merged[k] = applyTextReplaces(cur, ops, `${el.id}.${k}`, [el.id]);
+          }
+          return merged;
+        };
         for (const el of targets) {
           if (el.kind === "part") {
-            for (const [k, v] of Object.entries(command.values)) {
+            const effValues = resolveChangesFor(el, el.values);
+            for (const [k, v] of Object.entries(effValues)) {
               const why = packPartValueRefusal(model, el, k, v);
               if (why) refuse("invalid_value", why, [el.id]);
             }
-            if (!peerReads(PARTS_PACK_VALUES_FEATURE)) refuse("invalid_value", `${elementName(el)} can't take pack parameters yet: the model server this model is open on is an older version that doesn't store them. Try again once the server is updated`, [el.id]);
-            if (Object.values(command.values).some((v) => typeof v === "string" && v.length > PARAM_TEXT_DEFAULT_MAX) && !peerReads(PARTS_LONG_TEXT_VALUES_FEATURE)) {
+            const hasPackKey = Object.keys(effValues).some((k) => PACK_PARAMETER_KEY.test(k));
+            if (hasPackKey && !peerReads(PARTS_PACK_VALUES_FEATURE)) refuse("invalid_value", `${elementName(el)} can't take pack parameters yet: the model server this model is open on is an older version that doesn't store them. Try again once the server is updated`, [el.id]);
+            if (Object.values(effValues).some((v) => typeof v === "string" && v.length > PARAM_TEXT_DEFAULT_MAX) && !peerReads(PARTS_LONG_TEXT_VALUES_FEATURE)) {
               refuse("invalid_value", `${elementName(el)} can't store text values longer than ${PARAM_TEXT_DEFAULT_MAX} characters yet: the model server is an older version. Try again once the server is updated`, [el.id]);
             }
             const values: Record<string, ParamValue> = { ...el.values };
-            for (const [k, v] of Object.entries(command.values)) {
+            for (const [k, v] of Object.entries(effValues)) {
               if (v === null) delete values[k];
               else values[k] = v;
             }
@@ -628,11 +657,12 @@ export function executeElementCommand(model: ModelState, command: ElementCommand
             continue;
           }
           if (!isCoreElement(el) && !isClassifiedElement(el)) {
-            const geomWhy = geometryValueRefusal(el, command.values, model.elements);
-            if (geomWhy) refuse("invalid_value", geomWhy, [el.id]);
             const raw = el as BimElement & { readonly values?: Record<string, ParamValue> };
+            const effValues = resolveChangesFor(el, raw.values ?? {});
+            const geomWhy = geometryValueRefusal(el, effValues, model.elements);
+            if (geomWhy) refuse("invalid_value", geomWhy, [el.id]);
             const values: Record<string, ParamValue> = { ...(raw.values ?? {}) };
-            for (const [k, v] of Object.entries(command.values)) {
+            for (const [k, v] of Object.entries(effValues)) {
               if (typeof v === "string" && v.length > PARAM_TEXT_DEFAULT_MAX) refuse("invalid_value", `${k} must be at most ${PARAM_TEXT_DEFAULT_MAX} characters`, [el.id]);
               if (v === null) delete values[k];
               else values[k] = v;
@@ -642,16 +672,17 @@ export function executeElementCommand(model: ModelState, command: ElementCommand
             continue;
           }
           const base = current(el);
-          const geomWhy = geometryValueRefusal(base, command.values, model.elements);
+          const effValues = resolveChangesFor(el, base.values ?? {});
+          const geomWhy = geometryValueRefusal(base, effValues, model.elements);
           if (geomWhy) refuse("invalid_value", geomWhy, [base.id]);
           const values: Record<string, ParamValue> = { ...(base.values ?? {}) };
-          for (const [k, v] of Object.entries(command.values)) {
+          for (const [k, v] of Object.entries(effValues)) {
             if (typeof v === "string" && v.length > PARAM_TEXT_DEFAULT_MAX) refuse("invalid_value", `${k} must be at most ${PARAM_TEXT_DEFAULT_MAX} characters`, [el.id]);
             if (v === null) delete values[k];
             else values[k] = v;
           }
           // A door or window's sill has to leave it inside its wall.
-          const sill = command.values[OPENING_SILL_KEY];
+          const sill = effValues[OPENING_SILL_KEY];
           if (base.kind === "opening" && sill !== undefined && sill !== null) {
             const host = reader.find(asElementId(base.hostId));
             const what = `${base.openingType.replace(/_/g, " ")}${base.mark ? ` ${base.mark}` : ""}`;
@@ -660,7 +691,7 @@ export function executeElementCommand(model: ModelState, command: ElementCommand
           }
           write(el, Object.keys(values).length === 0 ? without(base, "values") : { ...base, values });
         }
-        summary = `Set ${plural(Object.keys(command.values).length, "value")} on ${plural(targets.length, "element")}`;
+        summary = `Set ${plural(totalKeys, "value")} on ${plural(targets.length, "element")}`;
         break;
       }
       case "set_element_placement": {
@@ -678,7 +709,7 @@ export function executeElementCommand(model: ModelState, command: ElementCommand
         // Unbound now: the body profile its surfaces gave goes with them.
         const next = tied.kind === "wall" && tied.bodyProfile !== undefined && !surfaceBoundPlacement(tied) ? withoutProfile(tied) : tied;
         write(el, next);
-        summary = p.kind === "line" && p.topSurface ? `${coreElementName(el)}'s top now runs to ${surfaceBindingWords(p.topSurface)}` : (p.kind === "line" || p.kind === "point") && p.topLevelId !== undefined ? `${coreElementName(el)} now runs up to ${levelName(reader, p.topLevelId)}` : command.heightMm !== undefined ? `${coreElementName(el)} is now ${Math.round(command.heightMm)} mm tall, not tied to a level` : `Placed ${coreElementName(el)} as ${p.kind === "area" ? "an area" : `a ${p.kind}`}`;
+        summary = p.kind === "line" && p.topSurface ? `${coreElementName(el)}'s top now runs to ${surfaceBindingWords(p.topSurface)}` : (p.kind === "line" || p.kind === "point") && p.topLevelId !== undefined ? `${coreElementName(el)} now runs up to ${levelName(reader, p.topLevelId)}` : command.heightMm !== undefined ? `${coreElementName(el)} is now ${lengthText(Math.round(command.heightMm), unitSystemOf(model))} tall, not tied to a level` : `Placed ${coreElementName(el)} as ${p.kind === "area" ? "an area" : `a ${p.kind}`}`;
         break;
       }
       case "set_element_thickness": {
@@ -693,7 +724,7 @@ export function executeElementCommand(model: ModelState, command: ElementCommand
             write(el, thick.placement ? placed(thick, thick.placement) : thick);
           } else refuse("wrong_kind", `${coreElementName(el)} has no thickness to set; floors and walls do`, [el.id]);
         }
-        summary = `Set ${plural(targets.length, "element")} to ${t} mm thick`;
+        summary = `Set ${plural(targets.length, "element")} to ${fineLengthText(t, unitSystemOf(model))} thick`;
         break;
       }
       case "lock_elements":

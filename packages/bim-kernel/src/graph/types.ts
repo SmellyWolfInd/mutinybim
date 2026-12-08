@@ -93,6 +93,8 @@ export interface InputRef {
   /** The value as it stood when decided (shown when it has since changed). */
   readonly value?: number | string | boolean;
   readonly unit?: string;
+  /** Optional exact project document locator. Existing model-value inputs are unchanged. */
+  readonly evidence?: import("./document-evidence").DocumentEvidenceAnchor;
 }
 
 // ── Determinations (record kind `determination`) ───────────────────────────
@@ -127,6 +129,16 @@ export interface DeterminationBody {
   readonly publicNote?: string;
   /** Optional org/team-scoped context (correspondence, internal review) kept separate from public exports/snapshots. */
   readonly privateNote?: string;
+  /** Multi-firm party-scoped private notes; fail-closed filtered by `readerPartyId`. */
+  readonly privateNotes?: readonly import("./record-bedrock").PartyPrivateNote[];
+  /** Typed cross-record traceability links (e.g. `decided_from` an RFI, `verifies` a submittal). */
+  readonly links?: readonly import("./record-bedrock").RecordLink[];
+  /** Digest-pinned document evidence (PDF page/crop, image region, workbook cells) attached directly to the determination. */
+  readonly evidence?: readonly import("./document-evidence").DocumentEvidenceAnchor[];
+  /** Optional pinned temporal validity snapshot (element digests + Code-of-Record rule pins). */
+  readonly reliance?: import("../validity").Reliance;
+  /** Optional pin back to the Firm Decision Library template that produced this determination. */
+  readonly libraryTemplateRef?: { readonly id: string; readonly revision: number; readonly contentHash?: string };
   /** Who decided, as a person names themselves ("K. Example"). */
   readonly decidedBy: string;
   /** ISO 8601. */
@@ -324,6 +336,12 @@ export interface RuleRecord {
   readonly publicNote?: string;
   /** Optional org/team-scoped context kept separate from public exports/snapshots. */
   readonly privateNote?: string;
+  /** Multi-firm party-scoped private notes; fail-closed filtered by `readerPartyId`. */
+  readonly privateNotes?: readonly import("./record-bedrock").PartyPrivateNote[];
+  /** Typed cross-record traceability links (e.g. `relates_to` a Storybook determination or RFI). */
+  readonly links?: readonly import("./record-bedrock").RecordLink[];
+  /** Digest-pinned document evidence (AHJ ruling PDF, code commentary excerpt). */
+  readonly evidence?: readonly import("./document-evidence").DocumentEvidenceAnchor[];
 }
 
 /** One accepted value from a source (contract 1.4.0, optional). */
@@ -468,7 +486,7 @@ export interface ObservationElement extends ModelElementBase {
   readonly schemaVersion?: number;
 }
 
-export type GraphElement = DeterminationElement | RuleElement | RequirementStateElement | ObservationElement;
+export type GraphElement = DeterminationElement | RuleElement | RequirementStateElement | ObservationElement | import("./record-bedrock").IssuedArtifactElement;
 
 // ── Query answers ──────────────────────────────────────────────────────────
 
@@ -527,7 +545,8 @@ export type DecisionImpactKind = "determination" | "rule" | "requirement_state";
 
 /**
  * Low-token title-only summary of an active decision, local rule, or review
- * record impacted by touching/deleting model elements. Never carries `privateNote`.
+ * record impacted by touching/deleting model elements. Omits `privateNote`
+ * by default (fail-closed) unless the caller explicitly passes `includePrivateNotes: true`.
  */
 export interface DecisionImpactSummary {
   readonly id: ElementId;
@@ -537,13 +556,17 @@ export interface DecisionImpactSummary {
   readonly key: string;
   readonly title: string;
   readonly status: string;
-  /** Included when present; org-scoped `privateNote` is never exposed here. */
+  /** Included when present. */
   readonly publicNote?: string;
+  /** Org/team-scoped internal note; omitted unless caller explicitly opted in with `includePrivateNotes: true`. */
+  readonly privateNote?: string;
 }
 
 export interface DecisionImpactOptions {
   /** Also include active model-wide determinations (default false). */
   readonly includeModelWide?: boolean;
-  /** Maximum number of summaries returned (default 50). */
+  /** Maximum number of summaries returned (default 50; pass Infinity for uncapped enforcement). */
   readonly limit?: number;
+  /** Host-controlled opt-in to include org/team-scoped `privateNote` fields (default false, fail-closed). */
+  readonly includePrivateNotes?: boolean;
 }

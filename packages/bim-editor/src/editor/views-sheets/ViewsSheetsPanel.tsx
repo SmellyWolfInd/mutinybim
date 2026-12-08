@@ -12,7 +12,12 @@ import {
   DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '../../ui/dropdown-menu'
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '../../ui/empty'
@@ -20,6 +25,7 @@ import { Input } from '../../ui/input'
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from '../../ui/item'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../ui/tooltip'
 import { VIEW_DRAG_TYPE, VIEW_TYPE_LABEL, sameOpen, type CreatableViewType, type OpenItem } from './types'
+import { SHEET_DISCIPLINE_NONE, disciplineDisplayLabel, sheetDisciplineChoices, sheetGroupLabel, suggestSheetDiscipline } from './sheet-category'
 
 export type PanelRequest =
   | { readonly kind: 'new_view'; readonly viewType: CreatableViewType }
@@ -31,12 +37,20 @@ export type PanelRequest =
   | { readonly kind: 'duplicate_view'; readonly view: ViewElement }
   | { readonly kind: 'delete_view'; readonly view: ViewElement }
   | { readonly kind: 'edit_sheet'; readonly sheet: Sheet }
+  /**
+   * Set or clear the sheet's discipline from the row menu. Null clears it.
+   * The menu stays in this file and uses `onRequest`, the browser's existing
+   * channel, so the shared screen handles one request instead of a second callback.
+   * A browser group is left as it is: it still names the heading.
+   */
+  | { readonly kind: 'set_sheet_discipline'; readonly sheet: Sheet; readonly discipline: string | null }
   | { readonly kind: 'delete_sheet'; readonly sheet: Sheet }
   | { readonly kind: 'arrange_sheet'; readonly sheet: Sheet }
   | { readonly kind: 'sheet_revisions'; readonly sheet: Sheet }
   | { readonly kind: 'print_set' }
   | { readonly kind: 'issue_set' }
   | { readonly kind: 'export_ifc' }
+  | { readonly kind: 'export_3d' }
   /** Sheets › Project info: the facts every title block prints, filled in once. */
   | { readonly kind: 'project_info' }
   /** Open Cmd+J on a new thread with a drafted prompt to make sheets, views and schedules by script (nothing is sent or changed until the person approves). */
@@ -84,6 +98,7 @@ const GROUPS: ReadonlyArray<{ type: ViewElement['viewType']; title: string }> = 
   { type: 'ceiling_plan', title: 'Ceiling plans' },
   { type: 'section', title: 'Sections' },
   { type: 'elevation', title: 'Elevations' },
+  { type: 'profile', title: 'Profiles' },
   { type: 'three_d', title: '3D views' },
   { type: 'detail', title: 'Detail views' },
   { type: 'schedule', title: 'Schedules' },
@@ -164,14 +179,6 @@ export function NewMenuItems({ onRequest, disabled }: { onRequest: (request: Pan
 
 type ViewGroupMode = 'type' | 'discipline' | 'level' | 'sheet'
 type ViewSortMode = 'default' | 'name' | 'discipline'
-
-function disciplineDisplayLabel(raw: string | undefined): string {
-  const d = raw?.trim().toLowerCase()
-  if (!d) return 'Coordination / All'
-  if (d === 'architecture' || d === 'architectural') return 'Architectural'
-  if (d === 'structure') return 'Structural'
-  return disciplineLabel(d)
-}
 
 const DISCIPLINE_ORDER: Readonly<Record<string, number>> = {
   Architectural: 10,
@@ -311,16 +318,11 @@ export function ViewsSheetsPanel({ model, canEdit, blockedReason, open, onOpen, 
     [index],
   )
   const sheetGroups = useMemo(() => {
-    const hasGrouping = sheets.some((s) => Boolean(s.props?.group?.trim() || s.props?.discipline?.trim()))
+    const labelOf = (s: Sheet): string => sheetGroupLabel(s.props?.group, s.props?.discipline, s.number)
+    const hasGrouping = sheets.some(
+      (s) => Boolean(s.props?.group?.trim() || s.props?.discipline?.trim() || suggestSheetDiscipline(s.number)),
+    )
     if (!hasGrouping) return null
-    const labelOf = (s: Sheet): string => {
-      if (s.props?.group?.trim()) return s.props.group.trim()
-      const d = s.props?.discipline?.trim().toLowerCase()
-      if (!d) return 'Other'
-      if (d === 'architecture' || d === 'architectural') return 'Architectural'
-      if (d === 'structure') return 'Structural'
-      return d.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
-    }
     const buckets = new Map<string, { readonly label: string; minSort: number; readonly items: Sheet[] }>()
     for (const s of sheets) {
       const label = labelOf(s)
@@ -337,7 +339,7 @@ export function ViewsSheetsPanel({ model, canEdit, blockedReason, open, onOpen, 
   }, [sheets])
 
   return (
-    <section className="flex flex-col gap-2" aria-label="Views and sheets" data-testid={headerless ? undefined : 'views-sheets-panel'}>
+    <section className="flex min-w-0 flex-col gap-2" aria-label="Views and sheets" data-testid={headerless ? undefined : 'views-sheets-panel'}>
       {!headerless && (
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-sm font-medium">Views and sheets</h2>
@@ -346,8 +348,8 @@ export function ViewsSheetsPanel({ model, canEdit, blockedReason, open, onOpen, 
       )}
 
       <ItemGroup className="gap-0.5">
-        <OpenRow label="3D model" description="Everything, live" active={sameOpen(open, { kind: 'model', mode: '3d' })} onOpen={() => onOpen({ kind: 'model', mode: '3d' })} />
-        <OpenRow label="Top-down plan" description="All levels, looking down" active={sameOpen(open, { kind: 'model', mode: 'plan' })} onOpen={() => onOpen({ kind: 'model', mode: 'plan' })} />
+        <OpenRow label="3D model" description="Everything, live" testId="open-row-3d" active={sameOpen(open, { kind: 'model', mode: '3d' })} onOpen={() => onOpen({ kind: 'model', mode: '3d' })} />
+        <OpenRow label="Top-down plan" description="All levels, looking down" testId="open-row-plan" active={sameOpen(open, { kind: 'model', mode: 'plan' })} onOpen={() => onOpen({ kind: 'model', mode: 'plan' })} />
       </ItemGroup>
 
       {!model ? (
@@ -420,6 +422,7 @@ export function ViewsSheetsPanel({ model, canEdit, blockedReason, open, onOpen, 
                                   key={view.id}
                                   view={view}
                                   levelName={viewLevelLabel(model, view)}
+                                  groupedByLevel={viewGroupBy === 'level'}
                                   onSheet={sheetNumberOf.get(view.id) ?? null}
                                   staleReason={staleDetailReasons.get(view.id) ?? null}
                                   active={open.kind === 'view' && open.id === view.id}
@@ -437,6 +440,7 @@ export function ViewsSheetsPanel({ model, canEdit, blockedReason, open, onOpen, 
                               key={view.id}
                               view={view}
                               levelName={viewLevelLabel(model, view)}
+                              groupedByLevel={viewGroupBy === 'level'}
                               onSheet={sheetNumberOf.get(view.id) ?? null}
                               staleReason={staleDetailReasons.get(view.id) ?? null}
                               active={open.kind === 'view' && open.id === view.id}
@@ -459,6 +463,7 @@ export function ViewsSheetsPanel({ model, canEdit, blockedReason, open, onOpen, 
                             key={view.id}
                             view={view}
                             levelName={viewLevelLabel(model, view)}
+                            groupedByLevel={false}
                             onSheet={sheetNumberOf.get(view.id) ?? null}
                             staleReason={staleDetailReasons.get(view.id) ?? null}
                             active={open.kind === 'view' && open.id === view.id}
@@ -559,6 +564,19 @@ export function viewLevelLabel(model: ModelState | null, view: ViewElement): str
   return (model ? canonicalViewLevel(model, level) : level) ?? null
 }
 
+/**
+ * Level suffix shown beside a view name in the sidebar: omitted when already grouped
+ * by level or when the view name already contains the level name (case-insensitive),
+ * so long view titles keep horizontal room instead of repeating the level.
+ */
+export function viewRowLevelSuffix(viewName: string, levelName: string | null, groupedByLevel = false): string | null {
+  if (groupedByLevel || !levelName) return null
+  const trimmedLevel = levelName.trim()
+  if (!trimmedLevel) return null
+  if (viewName.trim().toLowerCase().includes(trimmedLevel.toLowerCase())) return null
+  return trimmedLevel
+}
+
 function byLevelThenName(model: ModelState | null) {
   return (a: ViewElement, b: ViewElement): number =>
     (viewLevelLabel(model, a) ?? '').localeCompare(viewLevelLabel(model, b) ?? '', undefined, { numeric: true }) || a.name.localeCompare(b.name, undefined, { numeric: true })
@@ -567,26 +585,26 @@ function byLevelThenName(model: ModelState | null) {
 function Group({ title, count, children }: { title: string; count: number; children: React.ReactNode }) {
   const [open, setOpen] = useState(true)
   return (
-    <Collapsible open={open} onOpenChange={setOpen}>
+    <Collapsible open={open} onOpenChange={setOpen} className="min-w-0">
       <CollapsibleTrigger asChild>
-        <Button variant="ghost" size="sm" className="w-full justify-start px-1 text-xs font-medium text-muted-foreground">
+        <Button variant="ghost" size="sm" className="w-full min-w-0 justify-start px-1 text-xs font-medium text-muted-foreground">
           {open ? <ChevronDown data-icon="inline-start" /> : <ChevronRight data-icon="inline-start" />}
-          {title}
-          <span className="ml-auto tabular-nums">{count}</span>
+          <span className="min-w-0 truncate">{title}</span>
+          <span className="ml-auto shrink-0 tabular-nums">{count}</span>
         </Button>
       </CollapsibleTrigger>
       <CollapsibleContent>
-        <ItemGroup className="gap-0.5">{children}</ItemGroup>
+        <ItemGroup className="min-w-0 gap-0.5">{children}</ItemGroup>
       </CollapsibleContent>
     </Collapsible>
   )
 }
 
-function OpenRow({ label, description, active, onOpen }: { label: string; description: string; active: boolean; onOpen: () => void }) {
+function OpenRow({ label, description, active, onOpen, testId }: { label: string; description: string; active: boolean; onOpen: () => void; testId: string }) {
   return (
     <Item asChild size="xs" variant={active ? 'muted' : 'default'}>
-      <Button variant="ghost" className="h-auto justify-start" aria-current={active ? 'page' : undefined} onClick={onOpen}>
-        <ItemContent>
+      <Button variant="ghost" className="h-auto min-w-0 justify-start" aria-current={active ? 'page' : undefined} title={`${label} — ${description}`} data-testid={testId} onClick={onOpen}>
+        <ItemContent className="min-w-0">
           <ItemTitle className="text-xs">{label}</ItemTitle>
           <ItemDescription className="text-xs">{description}</ItemDescription>
         </ItemContent>
@@ -598,6 +616,7 @@ function OpenRow({ label, description, active, onOpen }: { label: string; descri
 function ViewRow({
   view,
   levelName,
+  groupedByLevel,
   onSheet,
   staleReason,
   active,
@@ -609,6 +628,7 @@ function ViewRow({
 }: {
   view: ViewElement
   levelName: string | null
+  groupedByLevel: boolean
   onSheet: string | null
   staleReason: string | null
   active: boolean
@@ -621,6 +641,9 @@ function ViewRow({
   const [renaming, setRenaming] = useState(false)
   const [draftName, setDraftName] = useState(view.name)
   const draggable = canEdit && onSheet === null && !renaming
+  const viewTypeLabel = view.viewType === 'profile' ? 'Profile' : VIEW_TYPE_LABEL[view.viewType]
+  const levelSuffix = viewRowLevelSuffix(view.name, levelName, groupedByLevel)
+  const tooltipHeading = levelSuffix ? `${view.name} (${levelSuffix})` : view.name
 
   const beginInlineRename = () => {
     if (!canEdit) return
@@ -640,7 +663,7 @@ function ViewRow({
   }
 
   return (
-    <Item size="xs" variant={active ? 'muted' : 'default'} className="flex-nowrap gap-1 py-0.5 pl-2 pr-0.5" data-testid={`view-row-${view.id}`}>
+    <Item size="xs" variant={active ? 'muted' : 'default'} className="min-w-0 flex-nowrap gap-0.5 py-0.5 pl-1.5 pr-0.5" data-testid={`view-row-${view.id}`}>
       {renaming ? (
         <Input
           value={draftName}
@@ -668,30 +691,30 @@ function ViewRow({
             <Button
               variant="ghost"
               size="sm"
-              className="min-w-0 flex-1 justify-start px-1 font-normal"
+              className="min-w-0 flex-1 justify-start gap-1 overflow-hidden px-1 font-normal"
               aria-current={active ? 'page' : undefined}
+              title={view.name}
               onClick={onOpen}
-              onDoubleClick={(e) => {
-                if (!canEdit) return
-                e.stopPropagation()
-                beginInlineRename()
-              }}
               draggable={draggable}
               onDragStart={(e) => {
                 e.dataTransfer.setData(VIEW_DRAG_TYPE, view.id)
                 e.dataTransfer.effectAllowed = 'copy'
               }}
             >
-              <span className="truncate">{view.name}</span>
-              {levelName && <span className="shrink-0 text-muted-foreground">{levelName}</span>}
+              <span className="min-w-0 flex-1 truncate text-left">{view.name}</span>
+              {levelSuffix && (
+                <span className="min-w-0 max-w-[35%] shrink truncate text-[11px] text-muted-foreground" data-testid={`view-level-${view.id}`}>
+                  {levelSuffix}
+                </span>
+              )}
             </Button>
           </TooltipTrigger>
           <TooltipContent>
             {onSheet
-              ? `${VIEW_TYPE_LABEL[view.viewType]}. On sheet ${onSheet}.${canEdit ? ' Double-click to rename.' : ''}`
+              ? `${tooltipHeading} · ${viewTypeLabel}. On sheet ${onSheet}. Click to open it in a tab.${canEdit ? ' Rename it from the menu.' : ''}`
               : canEdit
-                ? `${VIEW_TYPE_LABEL[view.viewType]}. Open it, double-click to rename, or drag it onto an open sheet.`
-                : VIEW_TYPE_LABEL[view.viewType]}
+                ? `${tooltipHeading} · ${viewTypeLabel}. Click to open it in a tab. Rename it from the menu, or drag it onto an open sheet.`
+                : `${tooltipHeading} · ${viewTypeLabel}. Click to open it in a tab.`}
           </TooltipContent>
         </Tooltip>
       )}
@@ -700,7 +723,7 @@ function ViewRow({
           <TooltipTrigger asChild>
             <Badge
               variant="destructive"
-              className="shrink-0 text-[10px]"
+              className="shrink-0 px-1.5 py-0 text-[10px]"
               data-testid={`view-stale-badge-${view.id}`}
             >
               Stale
@@ -710,17 +733,17 @@ function ViewRow({
         </Tooltip>
       )}
       {onSheet && (
-        <Badge variant="outline" className="shrink-0 text-[10px]">
+        <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
           {onSheet}
         </Badge>
       )}
-      <ItemActions>
+      <ItemActions className="shrink-0">
         <RowMenu
           label={`Actions for view ${view.name}`}
           canEdit={canEdit}
           blockedReason={blockedReason}
           items={[
-            { label: 'Rename…', onSelect: () => onRequest({ kind: 'rename_view', view }) },
+            { label: 'Rename…', onSelect: () => beginInlineRename() },
             { label: 'Duplicate', onSelect: () => onRequest({ kind: 'duplicate_view', view }) },
             { label: 'Delete…', destructive: true, onSelect: () => onRequest({ kind: 'delete_view', view }) },
           ]}
@@ -747,29 +770,95 @@ function SheetRow({
   onOpen: () => void
   onRequest: (request: PanelRequest) => void
 }) {
+  const fullName = sheet.title ? `${sheet.number} — ${sheet.title}` : sheet.number
   return (
-    <Item size="xs" variant={active ? 'muted' : 'default'} className="flex-nowrap gap-1 py-0.5 pl-2 pr-0.5" data-testid={`sheet-row-${sheet.number}`}>
-      <Button variant="ghost" size="sm" className="min-w-0 flex-1 justify-start px-1 font-normal" aria-current={active ? 'page' : undefined} onClick={onOpen}>
+    <Item size="xs" variant={active ? 'muted' : 'default'} className="min-w-0 flex-nowrap gap-0.5 py-0.5 pl-1.5 pr-0.5" data-testid={`sheet-row-${sheet.number}`}>
+      <Button
+        variant="ghost"
+        size="sm"
+        className="min-w-0 flex-1 justify-start gap-1.5 overflow-hidden px-1 font-normal"
+        aria-current={active ? 'page' : undefined}
+        title={fullName}
+        onClick={onOpen}
+      >
         <span className="shrink-0 font-medium">{sheet.number}</span>
-        <span className="truncate text-muted-foreground">{sheet.title}</span>
+        <span className="min-w-0 flex-1 truncate text-left text-muted-foreground">{sheet.title}</span>
       </Button>
-      <span className="shrink-0 text-[10px] text-muted-foreground tabular-nums" aria-label={`${viewCount} views placed`}>
+      <span className="shrink-0 px-0.5 text-[10px] text-muted-foreground tabular-nums" aria-label={`${viewCount} views placed`} title={`${viewCount} ${viewCount === 1 ? 'view' : 'views'} placed`}>
         {viewCount}
       </span>
-      <ItemActions>
-        <RowMenu
-          label={`Actions for sheet ${sheet.number}`}
-          canEdit={canEdit}
-          blockedReason={blockedReason}
-          items={[
-            { label: 'Number, name and title block…', onSelect: () => onRequest({ kind: 'edit_sheet', sheet }) },
-            { label: 'Arrange views…', onSelect: () => onRequest({ kind: 'arrange_sheet', sheet }) },
-            { label: 'Revisions…', onSelect: () => onRequest({ kind: 'sheet_revisions', sheet }) },
-            { label: 'Delete…', destructive: true, onSelect: () => onRequest({ kind: 'delete_sheet', sheet }) },
-          ]}
-        />
+      <ItemActions className="shrink-0">
+        <SheetRowMenu sheet={sheet} canEdit={canEdit} blockedReason={blockedReason} onRequest={onRequest} />
       </ItemActions>
     </Item>
+  )
+}
+
+function SheetRowMenu({
+  sheet,
+  canEdit,
+  blockedReason,
+  onRequest,
+}: {
+  sheet: Sheet
+  canEdit: boolean
+  blockedReason: string
+  onRequest: Parameters<typeof ViewsSheetsPanel>[0]['onRequest']
+}) {
+  const stored = sheet.props?.discipline?.trim() || ''
+  const current = stored || SHEET_DISCIPLINE_NONE
+  const choices = sheetDisciplineChoices(stored ? [stored] : [])
+  const browserGroup = sheet.props?.group?.trim() ?? ''
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="ghost" size="icon-xs" aria-label={`Actions for sheet ${sheet.number}`}>
+          <MoreHorizontal />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        {!canEdit && <DropdownMenuLabel className="max-w-56 text-xs font-normal text-muted-foreground">{blockedReason}</DropdownMenuLabel>}
+        <DropdownMenuGroup>
+          <DropdownMenuItem disabled={!canEdit} data-testid={`sheet-properties-${sheet.number}`} onSelect={() => onRequest({ kind: 'edit_sheet', sheet })}>
+            Properties and title block…
+          </DropdownMenuItem>
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger disabled={!canEdit} data-testid={`sheet-category-${sheet.number}`}>
+              Category
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent>
+              {browserGroup ? (
+                <DropdownMenuLabel className="max-w-56 text-xs font-normal text-muted-foreground" data-testid={`sheet-category-group-note-${sheet.number}`}>
+                  Browser group &ldquo;{browserGroup}&rdquo; is the heading. Change it in Properties.
+                </DropdownMenuLabel>
+              ) : null}
+              <DropdownMenuRadioGroup
+                value={current}
+                onValueChange={(value) => onRequest({ kind: 'set_sheet_discipline', sheet, discipline: value === SHEET_DISCIPLINE_NONE ? null : value })}
+              >
+                <DropdownMenuRadioItem value={SHEET_DISCIPLINE_NONE} disabled={!canEdit} data-testid={`sheet-category-${sheet.number}-none`}>
+                  None (Other)
+                </DropdownMenuRadioItem>
+                {choices.map((d) => (
+                  <DropdownMenuRadioItem key={d.value} value={d.value} disabled={!canEdit} data-testid={`sheet-category-${sheet.number}-${d.value}`}>
+                    {d.label}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+          <DropdownMenuItem disabled={!canEdit} onSelect={() => onRequest({ kind: 'arrange_sheet', sheet })}>
+            Arrange views…
+          </DropdownMenuItem>
+          <DropdownMenuItem disabled={!canEdit} onSelect={() => onRequest({ kind: 'sheet_revisions', sheet })}>
+            Revisions…
+          </DropdownMenuItem>
+          <DropdownMenuItem disabled={!canEdit} className="text-danger-600" onSelect={() => onRequest({ kind: 'delete_sheet', sheet })}>
+            Delete…
+          </DropdownMenuItem>
+        </DropdownMenuGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }
 

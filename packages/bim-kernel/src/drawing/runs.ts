@@ -12,6 +12,7 @@ import type { Pen } from "./sheet";
 import { drawInsulationPlan } from "./insulation";
 import { styleOfSystemId, systemLineCode } from "../routing/system-graphics";
 import { partClearances } from "../spatial";
+import { clearanceLabel } from "../part-model/clearance";
 import { runViewCategory } from "../categories/element";
 import type { DetailLevel } from "../part-model/schema";
 import { resolveTextStyle } from "../organization/model";
@@ -1200,11 +1201,34 @@ function drawPartModelPlan(model: ModelState, part: PartInstance, line: LineFn):
 const MARK_SIZE_MM = 2.5;
 const CLEARANCE_TEXT_MM = 1.8;
 
+const UNIT_CIRCLE_CACHE = new Map<number, { readonly cos: Float64Array; readonly sin: Float64Array }>();
+
+function unitCircle(steps: number): { readonly cos: Float64Array; readonly sin: Float64Array } {
+  let entry = UNIT_CIRCLE_CACHE.get(steps);
+  if (!entry) {
+    const cos = new Float64Array(steps);
+    const sin = new Float64Array(steps);
+    const step = (Math.PI * 2) / steps;
+    for (let i = 0; i < steps; i++) {
+      const a = i * step;
+      cos[i] = Math.cos(a);
+      sin[i] = Math.sin(a);
+    }
+    entry = { cos, sin };
+    UNIT_CIRCLE_CACHE.set(steps, entry);
+  }
+  return entry;
+}
+
 function circlePolygon(center: Vec2, r: number, steps = 20): Vec2[] {
-  return Array.from({ length: steps }, (_, i) => {
-    const a = (i / steps) * Math.PI * 2;
-    return { x: center.x + r * Math.cos(a), y: center.y + r * Math.sin(a) };
-  });
+  const { cos, sin } = unitCircle(steps);
+  const cx = center.x;
+  const cy = center.y;
+  const out = new Array<Vec2>(steps);
+  for (let i = 0; i < steps; i++) {
+    out[i] = { x: cx + r * cos[i]!, y: cy + r * sin[i]! };
+  }
+  return out;
 }
 
 function boxesOverlap(a: PartLabelBox, b: PartLabelBox): boolean {
@@ -1740,7 +1764,7 @@ export function drawPartClearancesBatch(
 /** A placed part's clearance zones in plan: a dashed outline each, with wrapped text kept strictly inside the zone. */
 export function drawPartClearances(model: ModelState, part: PartInstance, line: LineFn, text: TextFn, viewScale = DEFAULT_SYMBOL_SCALE, takenBoxes?: PartLabelStore): void {
   const zones: BatchedClearanceZone[] = partClearances(model, part).map((z) => ({
-    name: z.name,
+    name: clearanceLabel(z),
     corners: z.corners,
     line,
     text,

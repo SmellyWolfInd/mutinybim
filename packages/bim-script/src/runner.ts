@@ -1,4 +1,4 @@
-import { STORYBOOK_CHANGE_NOTE_KEY, decisionImpactsFor, directTouchedIdsOf, executeCommand, linkedDetailImpacts, withUpgradePolicy, type ModelState } from "@permitzip/bim-kernel";
+import { STORYBOOK_CHANGE_NOTE_KEY, decisionImpactsFor, directTouchedIdsOf, executeCommand, linkedDetailImpacts, partsOfChangedTypes, withUpgradePolicy, type ModelState } from "@permitzip/bim-kernel";
 import type { ScriptManifest, ScriptValue } from "@permitzip/bim-library";
 import { runScript, type RunScriptInput } from "./context";
 import type { ScriptDefinition } from "./define";
@@ -144,7 +144,7 @@ export function analyzeScriptOutputImpacts(beforeModel: ModelState, output: Scri
         supersededInRun.set(cmd.determinationId, cmd.newDeterminationId);
       }
     }
-    const res = withUpgradePolicy((f) => featureSet.has(f), () => executeCommand(head, batch));
+    const res = withUpgradePolicy((f) => featureSet.has(f), () => executeCommand(head, batch, { actorId: "script-runner", actor: { id: "script-runner", name: "Script", kind: "human" as const } }));
     if (!res.ok) break;
     head = res.model;
     for (const id of directTouchedIdsOf(res) ?? res.changedIds) {
@@ -167,9 +167,11 @@ export function analyzeScriptOutputImpacts(beforeModel: ModelState, output: Scri
   }
 
   const touched = [...modifiedOrDeleted];
+  // A shared part type's edit reaches every placed part of that type, and the decisions on them.
+  const governed = [...touched, ...partsOfChangedTypes(beforeModel, head, touched).filter((id) => !modifiedOrDeleted.has(id))];
   const decisionImpacts: ScriptDecisionImpact[] =
     touched.length > 0
-      ? decisionImpactsFor(beforeModel, touched).map((d) => {
+      ? decisionImpactsFor(beforeModel, governed).map((d) => {
           const supersededBy = supersededInRun.get(d.id);
           return {
             id: d.id,

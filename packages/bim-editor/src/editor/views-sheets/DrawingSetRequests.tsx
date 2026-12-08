@@ -6,6 +6,8 @@ import { toast } from 'sonner'
 import { documentIndex, elementsOfKind, type ModelState, type Sheet } from '@permitzip/bim-kernel'
 import type { EditorHost } from '@permitzip/bim-editor-host'
 import { useEditorHost } from '@permitzip/bim-editor/host'
+import { Button } from '../../ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../../ui/dialog'
 import { agentDrawingPrompt } from '../../contracts/building-model/agent-drawing-prompt'
 import type { SaveState } from './DrawingSetDialogs'
 import type { PanelRequest } from './ViewsSheetsPanel'
@@ -16,6 +18,7 @@ const RevisionsDialog = dynamic(() => import('./DrawingSetDialogs').then((m) => 
 const PrintSetDialog = dynamic(() => import('./DrawingSetDialogs').then((m) => m.PrintSetDialog), { ssr: false })
 const IssueSetDialog = dynamic(() => import('./DrawingSetDialogs').then((m) => m.IssueSetDialog), { ssr: false })
 const IfcExportDialog = dynamic(() => import('../ifc-export/IfcExportDialog').then((m) => m.IfcExportDialog), { ssr: false })
+const Export3dDialog = dynamic(() => import('../export-3d/Export3dDialog').then((m) => m.Export3dDialog), { ssr: false })
 
 /** Where the host has no agent that takes a drafted request: what to do instead, and where to connect an AI when the host has such a page. */
 function noAgentToMakeDrawings(host: Pick<EditorHost, 'shell' | 'capabilities'>): void {
@@ -59,6 +62,9 @@ export function DrawingSetRequests({
   modelId,
   model,
   sheets,
+  selectedIds = [],
+  readSavedExportModel,
+  meshReferenceIds,
   save,
   canEdit,
   blockedReason,
@@ -75,6 +81,9 @@ export function DrawingSetRequests({
   modelId: string | null
   model: ModelState | null
   sheets: readonly Sheet[]
+  selectedIds?: readonly string[]
+  readSavedExportModel: (shownModelId: string | null) => ModelState | null
+  meshReferenceIds?: readonly string[]
   save: SaveState
   canEdit: boolean
   blockedReason: string
@@ -97,7 +106,28 @@ export function DrawingSetRequests({
     onDone()
   }, [host, request, model, projectId, projectName, projectNumber, onDone])
 
-  if (!request || !model) return null
+  if (!request) return null
+  if (request.kind === 'export_3d') {
+    const saved = readSavedExportModel(model?.modelId ?? null)
+    if (saved) return <Export3dDialog
+      model={saved}
+      isCurrentSavedModel={() => readSavedExportModel(saved.modelId) === saved}
+      referenceIds={meshReferenceIds}
+      projectName={projectName}
+      selectedIds={selectedIds}
+      onClose={onDone}
+    />
+    return <Dialog open onOpenChange={(open) => { if (!open) onDone() }}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Export 3D Model / AutoCAD DWG</DialogTitle>
+          <DialogDescription>A complete saved model is not available in this editor yet. Open the full model or reconnect to prepare an export.</DialogDescription>
+        </DialogHeader>
+        <DialogFooter><Button type="button" onClick={onDone}>Close</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
+  }
+  if (!model) return null
   switch (request.kind) {
     case 'arrange_sheet':
       return <ArrangeSheetDialog model={model} sheet={request.sheet} onCancel={onDone} submit={submit} />

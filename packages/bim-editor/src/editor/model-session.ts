@@ -30,6 +30,7 @@ import type { FaceHandle } from './PlusHandles'
 import { riseHint, type RiseStyle } from './route-rise'
 import { currentScope, cycle, hoverTo, scopeWord, tabHint, type PreHighlight } from './tab-select'
 import { getSelectionLocks, isSelectableUnderLocks } from './selection-locks'
+import { confirmedProposalObject, type ProposalObjectFocus } from './ifc-import/proposal-object-focus'
 
 /** How long "Connecting…" may show before the person is told why it isn't connecting. */
 export const CONNECT_TIMEOUT_MS = 10_000
@@ -1638,6 +1639,28 @@ export class ModelSession {
     this.events.onSelection(element ? { kind: 'authored', element } : null)
   }
 
+  /** Receipt links select a single exact element, never the hovered or linked selection. */
+  async selectProposalObject(request: ProposalObjectFocus, modelId: string): Promise<'selected' | 'unavailable' | 'locked' | 'superseded'> {
+    const confirmed = this.confirmedModel()
+    const element = confirmedProposalObject(confirmed, modelId, request)
+    const viewer = this.viewer
+    if (this.disposed || !viewer || !confirmed || !element || this.liveModelId() !== modelId ||
+        this.preview || (this.client?.pendingCount() ?? 0) > 0) return 'unavailable'
+    if (!isSelectableUnderLocks(element, getSelectionLocks(), confirmed)) return 'locked'
+    this.setGroup(null)
+    const token = ++this.selectionToken
+    await viewer.selectElement(element.id)
+    const current = confirmedProposalObject(this.confirmedModel(), modelId, request)
+    if (this.disposed || token !== this.selectionToken || this.viewer !== viewer) return 'superseded'
+    if (this.liveModelId() !== modelId || !current || this.preview || (this.client?.pendingCount() ?? 0) > 0) {
+      await viewer.selectElement(null)
+      return 'superseded'
+    }
+    this.selectedId = current.id
+    this.events.onSelection({ kind: 'authored', element: current })
+    return 'selected'
+  }
+
   /** Tab / Shift+Tab while hovering: widen or narrow the pre-highlight. Null when nothing is hovered. */
   tabCycle(direction: 1 | -1): string | null {
     if (!this.preHighlight) return null
@@ -2161,7 +2184,7 @@ export class ModelSession {
    * of presses previews as it goes and saves as one move (one undo step) once
    * the keys pause; Esc drops what hasn't saved.
    */
-  nudgeSelection(ids: readonly string[], key: NudgeKey, big: boolean): string {
+  nudgeSelection(ids: readonly string[], key: NudgeKey, big: boolean, axis?: RunPoint): string {
     const view = this.view
     const kernel = this.kernel
     if (!view || !kernel || !this.client) return "Live editing isn't connected, so nothing can be nudged."
@@ -2170,7 +2193,7 @@ export class ModelSession {
     if (ids.length === 0) return 'Select something first; arrow keys nudge the selection.'
     if (this.nudge && (this.nudge.ids.length !== ids.length || this.nudge.ids.some((id, i) => id !== ids[i]))) this.flushNudge()
     const step = big ? MM_PER_FT : MM_PER_IN
-    const dir = key === 'PageUp' ? { x: 0, y: 0, z: 1 } : key === 'PageDown' ? { x: 0, y: 0, z: -1 } : { ...this.screenAxis(ids, key), z: 0 }
+    const dir = axis ?? (key === 'PageUp' ? { x: 0, y: 0, z: 1 } : key === 'PageDown' ? { x: 0, y: 0, z: -1 } : { ...this.screenAxis(ids, key), z: 0 })
     const before = this.nudge?.delta ?? { x: 0, y: 0, z: 0 }
     const delta = { x: before.x + dir.x * step, y: before.y + dir.y * step, z: before.z + dir.z * step }
     const command = this.nudgeCommand(this.previewViewOf(view), ids, delta)
@@ -2180,7 +2203,7 @@ export class ModelSession {
     if (this.nudge) clearTimeout(this.nudge.timer)
     this.nudge = { ids: [...ids], delta, command, timer: setTimeout(() => this.flushNudge(), NUDGE_SETTLE_MS) }
     this.preview = res.model
-    if (this.accepted) this.viewer?.setAuthored(this.accepted, this.preview)
+    this.redraw()
     return `Nudged ${nudgeWords(delta)}. It saves as one move when you pause; Esc puts it back, Ctrl+Z undoes it after.`
   }
 

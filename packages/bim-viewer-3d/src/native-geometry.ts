@@ -9,8 +9,10 @@
 import {
   colourNumber,
   columnVerticalSpan,
+  flatSlabTopOffsetMm,
   fittingBody,
   fittingMesh,
+  openSectionTubes,
   flexRings,
   insulationEnvelope,
   isBuildingStoryLevel,
@@ -60,6 +62,7 @@ import {
   type KindSolidShape,
   type Vec2,
 } from "@permitzip/bim-kernel";
+import { withModelPacks } from "@permitzip/bim-kernel/packs";
 import { kernelToScene, MM, planAngleToSceneYaw, type Vec3Tuple } from "./coords";
 import { prismsSolid, type PrismBlock } from "./prism-mesh";
 
@@ -356,7 +359,7 @@ function scaleBy(v: RunPoint, k: number): RunPoint {
  */
 export function runSolids(el: RunSegment | RunFitting, levelElevationMm: number, model?: ModelState): Solid[] {
   const base = { elementId: el.id, version: el.version };
-  const group: RenderGroup = el.domain === "duct" ? (el.kind === "run_segment" ? "duct" : "duct_fitting") : el.domain === "conduit" ? "electrical" : "pipe";
+  const group: RenderGroup = el.domain === "duct" ? (el.kind === "run_segment" ? "duct" : "duct_fitting") : el.domain === "conduit" || el.domain === "profile" ? "electrical" : "pipe";
   // Library fittings (duct sheet metal, pipe fittings with their hubs) draw their own body.
   if (el.kind === "run_fitting" && model && el.domain !== "conduit" && el.family !== undefined) {
     const solid = fittingMeshSolid(el, model.elements, levelElevationMm, group);
@@ -381,6 +384,12 @@ export function runSolids(el: RunSegment | RunFitting, levelElevationMm: number,
     const planLen = Math.hypot(dx, dy);
     const len = Math.hypot(planLen, dz);
     if (len === 0) return [];
+    if (el.domain === "profile" && el.size.shape === "rect" && el.size.openWallMm !== undefined) {
+      const rings = segmentRings(model?.elements ?? {}, el);
+      const tubes = openSectionTubes([{ rings: [rings.start, rings.end], faceted: true }], el.size);
+      const solid = meshSolid(el, fittingMesh({ family: null, tubes, plates: [], faces: {}, takeoffs: {} }), el.start, levelElevationMm, group);
+      return solid ? [solid] : [];
+    }
     const width = drawnWidth(el.size);
     const round = el.size.shape !== "rect";
     const height = round ? width : sizeHeight(el.size);
@@ -415,12 +424,16 @@ export function insulationSolids(el: RunSegment | RunFitting, levelElevationMm: 
   return solid ? [solid] : [];
 }
 
+/** An element's solids, read with its model's add-ons in force (`withModelPacks`) when the model is given. */
 export function elementSolids(el: BimElement, rules: ElevationRules = DEFAULT_ELEVATIONS, model?: ModelState): Solid[] {
-  const raw = rawElementSolids(el, rules, model);
-  if (!model || raw.length === 0) return raw;
-  const mat = resolveElementMaterial(model, el);
-  if (!mat) return raw;
-  return raw.map((s) => (s.group === "glazing" || s.materialId ? s : { ...s, materialId: mat.id }));
+  if (!model) return rawElementSolids(el, rules);
+  return withModelPacks(model.modelId, () => {
+    const raw = rawElementSolids(el, rules, model);
+    if (raw.length === 0) return raw;
+    const mat = resolveElementMaterial(model, el);
+    if (!mat) return raw;
+    return raw.map((s) => (s.group === "glazing" || s.materialId ? s : { ...s, materialId: mat.id }));
+  });
 }
 
 function rawElementSolids(el: BimElement, rules: ElevationRules = DEFAULT_ELEVATIONS, model?: ModelState): Solid[] {
@@ -618,6 +631,9 @@ function rawElementSolids(el: BimElement, rules: ElevationRules = DEFAULT_ELEVAT
       const xs = el.outline.map((p) => p.x);
       const ys = el.outline.map((p) => p.y);
       if (xs.length === 0) return [];
+      // Preserve the existing fallback for unsupported sloped area bodies.
+      const slabTop = floor + (el.placement?.kind === "area" && el.placement.slope && Number.isFinite(el.placement.offsetMm)
+        ? el.placement.offsetMm : flatSlabTopOffsetMm(el));
       const holes = el.placement?.kind === "area" && el.placement.holes ? el.placement.holes.filter((h) => h.length >= 3) : [];
       if (holes.length > 0) {
         const pieces = splitOutlineAroundHoles(el.outline, holes);
@@ -625,13 +641,13 @@ function rawElementSolids(el: BimElement, rules: ElevationRules = DEFAULT_ELEVAT
           el.id,
           el.version,
           "slab",
-          pieces.map((outline) => ({ outline, z0: floor - el.thickness, z1: floor })),
+          pieces.map((outline) => ({ outline, z0: slabTop - el.thickness, z1: slabTop })),
         );
         return solid ? [solid] : [];
       }
       // Any outline but a plain rectangle is drawn as drawn (an L, a skewed corner), not as its bounding box.
       if (!isAxisRectangle(el.outline)) {
-        const solid = prismsSolid(el.id, el.version, "slab", [{ outline: el.outline, z0: floor - el.thickness, z1: floor }]);
+        const solid = prismsSolid(el.id, el.version, "slab", [{ outline: el.outline, z0: slabTop - el.thickness, z1: slabTop }]);
         return solid ? [solid] : [];
       }
       const minX = Math.min(...xs);
@@ -643,7 +659,7 @@ function rawElementSolids(el: BimElement, rules: ElevationRules = DEFAULT_ELEVAT
           ...base,
           group: "slab",
           shape: "box",
-          center: kernelToScene((minX + maxX) / 2, (minY + maxY) / 2, floor - el.thickness / 2),
+          center: kernelToScene((minX + maxX) / 2, (minY + maxY) / 2, slabTop - el.thickness / 2),
           size: [(maxX - minX) * MM, el.thickness * MM, (maxY - minY) * MM],
           yaw: 0,
         },
@@ -1092,14 +1108,14 @@ function groupOfClassPart(part: ClassSolidPart): RenderGroup {
   return part.shape.role === "equipment" ? "equipment" : "pipe";
 }
 
-/** A class body as solids: its prisms merged into one mesh per look and role (a frame, its leaf, its glass), runs as boxes. */
+/** A class body as solids: its prisms merged into one mesh per look and role (a frame, its leaf, its glass), runs with their section along their own direction, meshes directly. */
 export function classBodySolids(el: BimElement, parts: readonly ClassSolidPart[]): Solid[] {
   const blocks = new Map<RenderGroup, PrismBlock[]>();
   const out: Solid[] = [];
   for (const part of parts) {
     const group = groupOfClassPart(part);
     const shape = part.shape;
-    if (shape.form === "run") {
+    if (shape.form === "run" || shape.form === "mesh") {
       out.push(...kindShapeSolids(el, shape, group));
       continue;
     }
@@ -1115,13 +1131,78 @@ export function classBodySolids(el: BimElement, parts: readonly ClassSolidPart[]
   return out;
 }
 
+/** A `KindSolidShape` of form `"mesh"` (world mm) as one mesh solid in scene metres around its centre. */
+function kindMeshSolid(
+  el: BimElement,
+  shape: Extract<KindSolidShape, { readonly form: "mesh" }>,
+  group: RenderGroup,
+): Solid | null {
+  const vertexCount = Math.floor(shape.positionsMm.length / 3);
+  const indexCount = Math.floor(shape.indices.length / 3) * 3;
+  if (vertexCount < 3 || indexCount < 3) return null;
+  const posLen = vertexCount * 3;
+  let loX = Infinity;
+  let loY = Infinity;
+  let loZ = Infinity;
+  let hiX = -Infinity;
+  let hiY = -Infinity;
+  let hiZ = -Infinity;
+  for (let i = 0; i < posLen; i += 3) {
+    const sx = (shape.positionsMm[i] ?? 0) * MM;
+    const sy = (shape.positionsMm[i + 2] ?? 0) * MM;
+    const sz = -(shape.positionsMm[i + 1] ?? 0) * MM;
+    if (sx < loX) loX = sx;
+    if (sx > hiX) hiX = sx;
+    if (sy < loY) loY = sy;
+    if (sy > hiY) hiY = sy;
+    if (sz < loZ) loZ = sz;
+    if (sz > hiZ) hiZ = sz;
+  }
+  if (!Number.isFinite(loX) || !Number.isFinite(loY) || !Number.isFinite(loZ)) return null;
+  const center: Vec3Tuple = [(loX + hiX) / 2, (loY + hiY) / 2, (loZ + hiZ) / 2];
+  const [cx, cy, cz] = center;
+  const positions = new Float32Array(posLen);
+  for (let i = 0; i < posLen; i += 3) {
+    positions[i] = (shape.positionsMm[i] ?? 0) * MM - cx;
+    positions[i + 1] = (shape.positionsMm[i + 2] ?? 0) * MM - cy;
+    positions[i + 2] = -(shape.positionsMm[i + 1] ?? 0) * MM - cz;
+  }
+  const indices = new Uint32Array(indexCount);
+  for (let i = 0; i < indexCount; i++) indices[i] = shape.indices[i] ?? 0;
+  const size: Vec3Tuple = [hiX - loX, hiY - loY, hiZ - loZ];
+  return { elementId: el.id, version: el.version, group, shape: "mesh", center, size, yaw: 0, mesh: { positions, indices } };
+}
+
+/**
+ * A straight run of one cross-section from `a` to `b`, drawn the way IFC export sweeps it and the way a
+ * `run_segment` draws: along its own direction, rise included, with its section (a round run as a
+ * cylinder, a rectangular one its width by its height). A sloped track, an upright one and a round shaft
+ * keep their shape in 3D.
+ */
+function runShapeSolids(el: BimElement, shape: Extract<KindSolidShape, { readonly form: "run" }>, group: RenderGroup): Solid[] {
+  const dx = shape.b.x - shape.a.x;
+  const dy = shape.b.y - shape.a.y;
+  const dz = shape.b.z - shape.a.z;
+  const planLen = Math.hypot(dx, dy);
+  const len = Math.hypot(planLen, dz);
+  if (len === 0) return [];
+  const width = drawnWidth(shape.size);
+  const round = shape.size.shape !== "rect";
+  const height = round ? width : sizeHeight(shape.size);
+  const base = { elementId: el.id, version: el.version, group };
+  const center = kernelToScene((shape.a.x + shape.b.x) / 2, (shape.a.y + shape.b.y) / 2, (shape.a.z + shape.b.z) / 2);
+  if (planLen < 0.01) {
+    return [round ? { ...base, shape: "cylinder", center, size: [len * MM, width * MM, width * MM], yaw: 0, vertical: true } : { ...base, shape: "box", center, size: [width * MM, len * MM, height * MM], yaw: 0 }];
+  }
+  const pitch = Math.abs(dz) > 1e-6 ? Math.atan2(dz, planLen) : 0;
+  return [{ ...base, shape: round ? "cylinder" : "box", center, size: [len * MM, height * MM, width * MM], yaw: planAngleToSceneYaw(dx, dy), ...(pitch !== 0 ? { pitch } : {}) }];
+}
+
 function kindShapeSolids(el: BimElement, shape: KindSolidShape, group: RenderGroup = groupOfKindShape(shape)): Solid[] {
-  if (shape.form === "run") {
-    const dx = shape.b.x - shape.a.x;
-    const dy = shape.b.y - shape.a.y;
-    const len = Math.hypot(dx, dy, shape.b.z - shape.a.z);
-    if (len === 0) return [];
-    return [{ elementId: el.id, version: el.version, group, shape: "box", center: kernelToScene((shape.a.x + shape.b.x) / 2, (shape.a.y + shape.b.y) / 2, (shape.a.z + shape.b.z) / 2), size: [len * MM, shape.sizeMm * MM, shape.sizeMm * MM], yaw: planAngleToSceneYaw(dx, dy) }];
+  if (shape.form === "run") return runShapeSolids(el, shape, group);
+  if (shape.form === "mesh") {
+    const solid = kindMeshSolid(el, shape, group);
+    return solid ? [solid] : [];
   }
   const blocks = shape.form === "prism" ? [{ outline: shape.outline, z0: shape.z0, z1: shape.z1 }] : shape.blocks;
   const solid = prismsSolid(el.id, el.version, group, blocks);
@@ -1446,8 +1527,16 @@ function collectRunLinkIds(el: BimElement, into: Set<string>): void {
  * filter, active packs and geometry readiness and only local-dependency records
  * changed (typical interactive MEP/part preview edits), only the changed
  * records and their immediate routed-link neighbours are rebuilt.
+ *
+ * Read with the model's add-ons in force (`withModelPacks`): a class body an
+ * add-on the model pins contributes (a louvre, a door's hardware) draws like a
+ * built-in one, and the packs it was read with are part of the reuse check.
  */
 export function modelSolids(model: ModelState, rules: ElevationRules = DEFAULT_ELEVATIONS, levels?: ReadonlySet<string>): Solid[] {
+  return withModelPacks(model.modelId, () => modelSolidsInScope(model, rules, levels));
+}
+
+function modelSolidsInScope(model: ModelState, rules: ElevationRules, levels: ReadonlySet<string> | undefined): Solid[] {
   const hasClass = hasClassSolids();
   const classRegistry = activeClassRegistry();
   const partReady = partGeometryReady();

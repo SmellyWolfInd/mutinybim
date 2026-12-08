@@ -7,6 +7,7 @@ import {
   commandIssueMessage,
   commandSchema,
   decisionImpactsFor,
+  partsOfChangedTypes,
   dependsOn,
   directTouchedIdsOf,
   elementsOfKind,
@@ -17,8 +18,11 @@ import {
   runProposer,
   storybookIndex,
   why,
+  withoutPrivateNote,
   withUpgradePolicy,
+  type BimElement,
   type Command,
+  type CommandError,
   type DecisionImpactSummary,
   type DependsOnAnswer,
   type GhostPlacement,
@@ -41,6 +45,7 @@ import { CalcModelKey } from "./calc-model-key";
 import type { ScriptDefinition } from "./define";
 import { deterministicId, seededRandom, type RunSeed } from "./determinism";
 import {
+  MAX_SCRIPT_EXPORTS,
   MAX_SCRIPT_RENDERS,
   MAX_SCRIPT_REPORT_BYTES,
   MAX_SCRIPT_REPORTS,
@@ -48,8 +53,10 @@ import {
   jsonBytes,
   stepRefusal,
   type EditStep,
+  type ScriptBranchAction,
   type ScriptDecisionImpact,
   type ScriptDetailImpact,
+  type ScriptExportRequest,
   type ScriptOutput,
   type ScriptRenderRequest,
   type ScriptReport,
@@ -57,7 +64,9 @@ import {
 import type { WorkNotes } from "./provenance";
 import { markScriptRefusal } from "./refusal";
 import { ScriptReadError, calcReadIssue, scriptCalcs, sliceAsModel, sliceReader, type ModelSlice, type SliceReader } from "./slice";
-import { bindWorking } from "./working";
+import { ScriptBuildError, bindWorking } from "./working";
+
+export { ScriptBuildError };
 
 /** A calculation a script can run (`ctx.calcs()`). */
 export interface ScriptCalcInfo {
@@ -132,6 +141,8 @@ export interface DecisionQueryFilter {
   readonly subjectId?: string;
   readonly key?: string;
   readonly includeModelWide?: boolean;
+  /** Opt-in to include org/team-scoped `privateNote` (only effective when the host authorized `includePrivateNotes: true` on the slice; default false, fail-closed). */
+  readonly includePrivateNotes?: boolean;
   readonly limit?: number;
 }
 
@@ -157,20 +168,25 @@ export interface ScriptDecisions {
   record(input: RecordDecisionInput): string;
   /** Supersedes an existing determination via `supersede_determination` and returns the new id. */
   supersede(input: SupersedeDecisionInput): string;
-  /** Queries active determinations, local rules, and review records (low-token summaries; no `privateNote`). */
+  /** Queries active determinations, local rules, and review records (low-token summaries; `privateNote` omitted by default unless host authorized `includePrivateNotes: true`). */
   query(filter?: DecisionQueryFilter): readonly DecisionImpactSummary[];
-  /** Progressive, token-bounded Provenance Storybook reader (never includes `privateNote`; capped at <= 25 entries). */
+  /** Progressive, token-bounded Provenance Storybook reader (capped at <= 25 entries; `privateNote` omitted by default unless host authorized `includePrivateNotes: true`). */
   storybook(filter?: StorybookIndexOptions): StorybookIndex;
   /** Backward knowledge-graph traversal: why an element, system, space, zone, or decision exists (requirements + Storybook entries). */
-  why(target: string | NodeRef, opts?: { readonly limit?: number }): ScriptWhyResult;
+  why(target: string | NodeRef, opts?: { readonly limit?: number; readonly includePrivateNotes?: boolean }): ScriptWhyResult;
   /** Forward knowledge-graph blast-radius traversal: requirements, governed decisions, linked details, and service links impacted if the target changes. */
-  dependsOn(target: string | NodeRef | ProposedEdit, opts?: { readonly limit?: number }): ScriptDependsOnResult;
+  dependsOn(target: string | NodeRef | ProposedEdit, opts?: { readonly limit?: number; readonly includePrivateNotes?: boolean }): ScriptDependsOnResult;
 }
 
 /** What a script's `run` works through. */
 export interface ScriptContext {
   readonly kind: ScriptKind;
-  /** The model, as far as the script's reads go. Edits it made are visible to later reads. */
+  /**
+   * The model, as far as the script's reads go. Edits it made are visible to
+   * later reads. Decisions, rules and requirement states omit their org-scoped
+   * `privateNote` by default (fail-closed) unless the host authorized
+   * `includePrivateNotes: true` when building the slice.
+   */
   readonly model: SliceReader;
   /** A new id, the same on every run with the same script, values and slice revision. */
   id(prefix?: string): string;
@@ -188,8 +204,12 @@ export interface ScriptContext {
   label(text: string): void;
   /**
    * Attaches optional two-layer work notes to this run: `publicNote` rides on
-   * public outputs/snapshots; `privateNote` stays org-scoped and is never
-   * serialized into public `ScriptOutput`.
+   * public outputs/snapshots; `privateNote` is saved in the model on the
+   * run's `script.change_note` decision (written for a `privateNote` even
+   * when the run also records or supersedes a decision). A run that saves no
+   * edits has nowhere to keep it, and stops saying so. Stored `privateNote`
+   * fields are omitted from script reads by default (fail-closed) unless the
+   * host explicitly authorizes `includePrivateNotes: true` for the caller.
    */
   note(notes: WorkNotes): void;
   /** Typed decision provenance helpers wrapping kernel `record_determination`, `supersede_determination`, and graph impact queries. */
@@ -203,6 +223,8 @@ export interface ScriptContext {
    * apply. If the run stops, what it reported so far is in the message.
    */
   report(label: string, value: unknown): void;
+  /** Use the exact-input model action review. File exports are listed but never written by this run. */
+  reviewActions(): void;
   /**
    * Queues a sheet or view PNG image to be rasterized by the host and attached
    * directly to `bim_run_script`'s answer (up to 6 images per run). Pure
@@ -210,6 +232,15 @@ export interface ScriptContext {
    * `documents.renderSheet` for high-level helpers.
    */
   render(request: ScriptRenderRequest): void;
+  /**
+   * Queues a 3D or file export (`glb`, `obj`, `stl`, `ifc`, or any registered
+   * `EXPORT_TARGET_POINT` format). A read-only script can download the saved
+   * revision immediately. A script that proposes changes returns an export
+   * manifest during preview, then returns downloads after explicit approval and
+   * a successful save (up to 6 exports per run). Use `documents.exportModel`
+   * for a high-level helper that resolves level names and part marks.
+   */
+  export(request: ScriptExportRequest): void;
   /** The engineering calculations a script can run (code calcs, duct and pipe reports, service size). */
   calcs(): readonly ScriptCalcInfo[];
   /**
@@ -268,6 +299,67 @@ function missingTradesWords(slice: ModelSlice): string {
   return `. This model's add-ons don't include ${missing.join(", ")}`;
 }
 
+/**
+ * A refusal for a record the kernel didn't find, in words that name what to
+ * add to `reads` when the run didn't load or ask for that record. An
+ * incomplete slice cannot tell "not on the model" from "not sent".
+ */
+function outsideSliceWords(slice: ModelSlice, working: ModelState, error: CommandError): string | null {
+  if (slice.complete) return null;
+  const requested = slice.reads.ids === "selection" ? slice.selection : slice.reads.ids;
+  const outsideScope = (id: string) => id !== "" && !Object.hasOwn(working.elements, id) && !Object.hasOwn(slice.elements, id) && !requested?.includes(id);
+  // A refusal can include the id of a proposed or edited record for context,
+  // not just the missing record. Don't tell the script to read that id.
+  const { message } = error;
+  const typed = error.elementIds.filter((id) => outsideScope(id) && message.includes(id));
+  // Older lookup messages can name a missing dependency only in the words
+  // (for example a sheet names the missing view, but the ID is the sheet).
+  const named = typed.length > 0 ? typed : [...message.matchAll(/([^\s",]+), which does not exist|Element ([^\s",]+) does not exist/g)]
+    .map((m) => m[1] ?? m[2] ?? "").filter(outsideScope);
+  const outside = [...new Set(named)];
+  if (outside.length === 0) return null;
+  const one = outside.length === 1;
+  const level = outside.some((id) => message.includes(`level ${id}`)) && !slice.reads.levels;
+  return `${outside.join(", ")} ${one ? "isn't" : "aren't"} in what this script reads, so this run can't see ${one ? "it" : "them"}, though the model may have ${one ? "it" : "them"}. Add ${outside.map((id) => `"${id}"`).join(", ")} to reads.ids${level ? ", or set reads.levels to true" : ""}, and run the script again.`;
+}
+
+/** What a `ctx.decisions` reader asks about: the subjects it names, a key, superseded versions. */
+interface DecisionAsk {
+  readonly ids?: readonly string[];
+  readonly key?: string;
+  readonly superseded?: boolean;
+  readonly pendingEvidence?: boolean;
+}
+
+/** The model's code of record, which every slice carries (`sliceModel`). */
+const modelCodeKey = (key: string) => key === "jurisdiction" || key.startsWith("code_of_record");
+
+/**
+ * Why a `ctx.decisions` reader can't answer from this run's slice, in words
+ * that name what to add to `reads`; null when it can. A slice brings the
+ * decisions in force on what the reads name and the model's code of record;
+ * with "determination" in `reads.kinds` (or the whole model) it has them all.
+ * Without this the reader answered nothing (MutinyBench v3.3 GV-03), as if
+ * sys-gas had no decisions.
+ */
+function decisionReadIssue(slice: ModelSlice, working: ModelState, call: string, ask: DecisionAsk): string | null {
+  if (slice.complete || slice.reads.kinds?.includes("determination")) return null;
+  const name = `ctx.decisions.${call}`;
+  const outside = [...new Set(ask.ids ?? [])].filter((id) => id !== "model" && working.elements[id] === undefined);
+  if (outside.length > 0) {
+    const one = outside.length === 1;
+    return `${name} asked about ${outside.join(", ")}, which ${one ? "isn't" : "aren't"} in what this script reads, so neither are ${one ? "its" : "their"} decisions. Add ${outside.map((id) => `"${id}"`).join(", ")} to reads.ids, or "determination" to reads.kinds.`;
+  }
+  if (ask.superseded) return `${name} asked for superseded decisions, and a script's reads bring only the decisions in force on what they name. Add "determination" to reads.kinds.`;
+  if (ask.pendingEvidence) return `${name} asked for unchecked OCR across draft decisions. Add "determination" to reads.kinds.`;
+  const modelWide = (ask.ids ?? []).length === 0 || ask.ids?.includes("model");
+  if (modelWide && ask.key !== undefined && !modelCodeKey(ask.key)) {
+    return `${name} looked for key "${ask.key}" across the whole model, and this script's reads bring only the decisions on what they name. Add "determination" to reads.kinds, or name the element the decision is about with subjectId.`;
+  }
+  if (ask.ids?.includes("model") && ask.key === undefined) return `${name} asked for the model's own decisions, and this script's reads bring only its code of record. Add "determination" to reads.kinds.`;
+  return null;
+}
+
 const GRAPH_RECORD_KINDS: ReadonlySet<string> = new Set(["determination", "rule", "requirement_state"]);
 
 /**
@@ -279,10 +371,22 @@ const GRAPH_RECORD_KINDS: ReadonlySet<string> = new Set(["determination", "rule"
  */
 export async function runScript(definition: ScriptDefinition, input: RunScriptInput): Promise<ScriptOutput> {
   const kind = definition.manifest.kind;
-  const seed: RunSeed = { scriptHash: input.scriptHash, values: input.values, revision: input.slice.revision };
+  const seed: RunSeed = { scriptHash: input.scriptHash, values: input.values, revision: input.slice.seedRevision ?? input.slice.revision };
   const random = seededRandom(seed);
   let counter = 0;
-  const initialModel: ModelState = sliceAsModel(input.slice);
+  const hostAllowsPrivateNotes = input.slice.includePrivateNotes === true;
+  const allowPrivate = (requested?: boolean): boolean => hostAllowsPrivateNotes && requested !== false;
+  const rawInitialModel: ModelState = sliceAsModel(input.slice);
+  // Defense-in-depth: even if a slice was constructed without `sliceModel`, strip stored
+  // `privateNote` fields unless the host explicitly opted in with `slice.includePrivateNotes: true`.
+  const initialModel: ModelState = hostAllowsPrivateNotes
+    ? rawInitialModel
+    : {
+        ...rawInitialModel,
+        elements: Object.fromEntries(
+          Object.entries(rawInitialModel.elements).map(([id, el]) => [id, withoutPrivateNote(el)]),
+        ) as Readonly<Record<string, BimElement>>,
+      };
   let working: ModelState = initialModel;
   const calcKeys = new Map<string, CalcModelKey>();
   const steps: EditStep[] = [];
@@ -293,14 +397,23 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
   const recordedInRun = new Set<string>();
   const types: { typeId: string; definition: PartTypeDefinition }[] = [];
   const typeIds = new Set<string>();
+  let branchAction: ScriptBranchAction | null = null;
+  const BRANCH_MIXED_ERROR = "Create, switch, or merge a branch in its own script first, then run your edit script on that branch.";
   let label = "";
   let publicNote = definition.notes?.publicNote?.trim() ?? "";
+  let privateNote = definition.notes?.privateNote?.trim() ?? "";
   const reports: ScriptReport[] = [];
   const renders: ScriptRenderRequest[] = [];
+  const exportsList: ScriptExportRequest[] = [];
+  let reviewActions = false;
   let reportBytes = 2;
   let reportsCut = false;
   const features = new Set(input.slice.features);
   const serverReads = (feature: string) => features.has(feature);
+  const decisionsInReach = (call: string, ask: DecisionAsk) => {
+    const issue = decisionReadIssue(input.slice, working, call, ask);
+    if (issue) throw new ScriptReadError(issue);
+  };
   const ctx: ScriptContext = {
     kind,
     model: sliceReader(input.slice, () => working),
@@ -313,10 +426,35 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
       if (notes.publicNote !== undefined) {
         publicNote = notes.publicNote.trim().slice(0, 1000);
       }
-      // `privateNote` is intentionally never attached to public `ScriptOutput`.
+      // Saved on the run's change note in the model (see the end of `runScript`).
+      if (notes.privateNote !== undefined) {
+        privateNote = notes.privateNote.trim();
+      }
     },
     decisions: {
       record(rec) {
+        const subject: unknown = rec?.subject;
+        const validKinds = new Set<string>(["space", "zone", "element", "model"]);
+        if (
+          !subject ||
+          typeof subject !== "object" ||
+          Array.isArray(subject) ||
+          !("kind" in subject) ||
+          typeof (subject as { kind?: unknown }).kind !== "string" ||
+          !validKinds.has((subject as { kind: string }).kind)
+        ) {
+          const shown = subject === undefined ? "undefined" : JSON.stringify(subject);
+          throw new ScriptRunError(
+            `ctx.decisions.record: invalid subject (${shown}). Expected { kind: "space" | "zone" | "element" | "model", id: string } (omit id when kind is "model").`,
+          );
+        }
+        const subjectKind = (subject as { kind: "space" | "zone" | "element" | "model" }).kind;
+        const subjectId = (subject as { id?: unknown }).id;
+        if (subjectKind !== "model" && (typeof subjectId !== "string" || !subjectId.trim())) {
+          throw new ScriptRunError(
+            `ctx.decisions.record: subject with kind "${subjectKind}" requires a non-empty string id. Expected { kind: "space" | "zone" | "element" | "model", id: string }.`,
+          );
+        }
         const determinationId = rec.determinationId?.trim() || ctx.id("det");
         ctx.edit({
           type: "record_determination",
@@ -359,6 +497,7 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
         return newDeterminationId;
       },
       query(filter = {}) {
+        decisionsInReach("query", { ids: filter.elementIds?.length ? filter.elementIds : filter.subjectId !== undefined ? [filter.subjectId] : [], key: filter.key });
         const limit = filter.limit ?? 50;
         let ids: string[];
         let includeModelWide = filter.includeModelWide ?? false;
@@ -390,7 +529,9 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
           ids = [...subjects];
           includeModelWide = filter.includeModelWide ?? true;
         }
-        const results = withPackSet(input.packs, () => decisionImpactsFor(working, ids, { includeModelWide, limit }));
+        const results = withPackSet(input.packs, () =>
+          decisionImpactsFor(working, ids, { includeModelWide, limit, includePrivateNotes: allowPrivate(filter.includePrivateNotes) }),
+        );
         return results.filter((item) => {
           if (filter.subjectId !== undefined && item.subjectId !== filter.subjectId) return false;
           if (filter.key !== undefined && item.key !== filter.key) return false;
@@ -398,17 +539,22 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
         });
       },
       storybook(filter = {}) {
+        decisionsInReach("storybook", { ids: [...(filter.subjectId !== undefined ? [filter.subjectId] : []), ...(filter.elementIds ?? [])], key: filter.key, superseded: filter.includeSuperseded, pendingEvidence: filter.pendingEvidenceOnly });
         const limit = Math.max(1, Math.min(filter.limit ?? 10, MAX_STORYBOOK_LIMIT));
-        return withPackSet(input.packs, () => storybookIndex(working, { ...filter, limit }));
+        return withPackSet(input.packs, () =>
+          storybookIndex(working, { ...filter, limit, includePrivateNotes: allowPrivate(filter.includePrivateNotes) }),
+        );
       },
       why(target, opts = {}) {
         const limit = Math.max(1, Math.min(opts.limit ?? 5, 15));
         const node = resolveGraphNode(working, target);
-        const requirements = withPackSet(input.packs, () => why(working, node, { limit }));
+        const unread = typeof target === "string" && !working.elements[target];
+        const requirements = unread ? { items: [], more: 0, empty: notReadWords(target) } : withPackSet(input.packs, () => why(working, node, { limit }));
         const story = withPackSet(input.packs, () =>
           storybookIndex(working, {
             ...(node.kind === "determination" ? { includeSuperseded: true } : {}),
             elementIds: [node.id],
+            includePrivateNotes: allowPrivate(opts.includePrivateNotes),
             limit: Math.min(limit, 8),
           }),
         );
@@ -426,7 +572,12 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
         const requirements = withPackSet(input.packs, () => dependsOn(working, resolved, { limit }));
         const decisions =
           targetIds.length > 0
-            ? withPackSet(input.packs, () => decisionImpactsFor(working, targetIds, { limit: Math.min(limit + 3, 10) }))
+            ? withPackSet(input.packs, () =>
+                decisionImpactsFor(working, targetIds, {
+                  limit: Math.min(limit + 3, 10),
+                  includePrivateNotes: allowPrivate(opts.includePrivateNotes),
+                }),
+              )
             : [];
         const detailImpacts: ScriptDetailImpact[] =
           targetIds.length > 0
@@ -458,6 +609,10 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
       reports.push(entry);
       reportBytes += bytes;
     },
+    reviewActions() {
+      if (kind === "part") throw new ScriptRunError("ctx.reviewActions is for model scripts. A part script uses the library approval workflow.");
+      reviewActions = true;
+    },
     render(request) {
       if (renders.length >= MAX_SCRIPT_RENDERS) {
         throw new ScriptRunError(`A script can request at most ${MAX_SCRIPT_RENDERS} rendered images per run.`);
@@ -467,6 +622,57 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
       }
       const cleanLabel = (request.label ?? "").trim().slice(0, 160) || `${request.kind} ${request.targetId}`;
       renders.push({ ...request, targetId: request.targetId.trim(), label: cleanLabel });
+    },
+    export(request) {
+      if (exportsList.length >= MAX_SCRIPT_EXPORTS) {
+        throw new ScriptRunError(`A script can request at most ${MAX_SCRIPT_EXPORTS} file exports per run.`);
+      }
+      if (!request || typeof request.target !== "string" || !request.target.trim()) {
+        throw new ScriptRunError('ctx.export requires { target: "glb" | "obj" | "stl" | "ifc" | ..., scope, label }.');
+      }
+      const target = request.target.trim();
+      const scope = request.scope;
+      if (!scope || (scope.kind !== "model" && scope.kind !== "level" && scope.kind !== "elements" && scope.kind !== "view" && scope.kind !== "sheet")) {
+        throw new ScriptRunError('ctx.export requires scope: { kind: "model" } | { kind: "level", levelId } | { kind: "elements", ids } | { kind: "view", viewId } | { kind: "sheet", sheetId }.');
+      }
+      if (scope.kind === "level" && !scope.levelId?.trim()) {
+        throw new ScriptRunError('ctx.export level scope requires a non-empty levelId.');
+      }
+      if (scope.kind === "view" && !scope.viewId?.trim()) {
+        throw new ScriptRunError('ctx.export view scope requires a non-empty viewId.');
+      }
+      if (scope.kind === "sheet" && !scope.sheetId?.trim()) {
+        throw new ScriptRunError('ctx.export sheet scope requires a non-empty sheetId.');
+      }
+      if (scope.kind === "elements" && (!Array.isArray(scope.ids) || scope.ids.length === 0)) {
+        throw new ScriptRunError('ctx.export elements scope requires at least one element or part type id.');
+      }
+      const cleanScope =
+        scope.kind === "level"
+          ? { kind: "level" as const, levelId: scope.levelId.trim() }
+          : scope.kind === "view"
+            ? { kind: "view" as const, viewId: scope.viewId.trim() }
+            : scope.kind === "sheet"
+              ? { kind: "sheet" as const, sheetId: scope.sheetId.trim() }
+              : scope.kind === "elements"
+                ? { kind: "elements" as const, ids: scope.ids.map((id) => id.trim()).filter(Boolean) }
+                : { kind: "model" as const };
+      if (cleanScope.kind === "elements" && cleanScope.ids.length === 0) {
+        throw new ScriptRunError('ctx.export elements scope requires at least one non-empty id.');
+      }
+      const cleanLabel = (request.label ?? "").trim().slice(0, 160) || `Export ${target.toUpperCase()}`;
+      exportsList.push({
+        target,
+        scope: cleanScope,
+        label: cleanLabel,
+        ...(request.fileName?.trim() ? { fileName: request.fileName.trim().slice(0, 160) } : {}),
+        ...(request.detail !== undefined ? { detail: request.detail } : {}),
+        ...(request.centerAtOrigin !== undefined ? { centerAtOrigin: request.centerAtOrigin } : {}),
+        ...(request.unit !== undefined ? { unit: request.unit } : {}),
+        ...(request.upAxis !== undefined ? { upAxis: request.upAxis } : {}),
+        ...(request.version !== undefined ? { version: request.version } : {}),
+        ...(request.mode !== undefined ? { mode: request.mode } : {}),
+      });
     },
     calcs() {
       return withPackSet(input.packs, () => scriptCalcs.list()).map((c) => ({ id: c.id, title: c.title, domain: c.domain, summary: c.summary, readsModel: c.needsModel }));
@@ -557,6 +763,7 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
     },
     edit(command) {
       if (kind === "part") throw new ScriptRunError("A part script makes part types (ctx.parts.define), not edits.");
+      if (branchAction !== null) throw new ScriptBuildError(BRANCH_MIXED_ERROR);
       const n = steps.length + 1;
       const why = stepRefusal(command);
       if (why) throw new ScriptRunError(`Step ${n}: ${why}`);
@@ -571,9 +778,15 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
         ...supersededInRun.values(),
         ...recordedInRun,
       ];
-      const execCtx = authorizedDeterminations.length > 0 ? { overrideDeterminationIds: authorizedDeterminations } : undefined;
+      const execCtx = {
+        actorId: "script-runner",
+        actor: { id: "script-runner", name: "Script", kind: "human" as const },
+        ...(authorizedDeterminations.length > 0 ? { overrideDeterminationIds: authorizedDeterminations } : {}),
+      };
       const result = withPackSet(input.packs, () => withUpgradePolicy(serverReads, () => executeCommand(working, step, execCtx)));
       if (!result.ok) {
+        const outside = result.error.code === "element_not_found" ? outsideSliceWords(input.slice, working, result.error) : null;
+        if (outside) throw markScriptRefusal(new ScriptRunError(`Step ${n} (${command.type}) was refused: ${outside}`), result.error);
         throw markScriptRefusal(new ScriptRunError(`Step ${n} (${command.type}) was refused: ${result.error.message}${missingTradesWords(input.slice)}`), result.error);
       }
       for (const key of calcKeys.values()) key.advance(working, result);
@@ -612,30 +825,85 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
     parts: {
       define(typeId, def) {
         if (kind !== "part") throw new ScriptRunError("Only a part script defines part types.");
+        if (branchAction !== null) throw new ScriptBuildError(BRANCH_MIXED_ERROR);
         if (typeIds.has(typeId)) throw new ScriptRunError(`Part type ${typeId} is defined twice.`);
         typeIds.add(typeId);
         types.push({ typeId, definition: def });
       },
     },
   };
-  bindWorking(ctx, { model: () => working, packs: input.packs, touchedIds: () => [...touched], features });
+  bindWorking(ctx, {
+    model: () => working, uneditedInput: () => steps.length || types.length ? undefined : initialModel,
+    packs: input.packs, touchedIds: () => [...touched], features, slice: input.slice,
+    recordBranchAction(action) {
+      if (steps.length > 0 || types.length > 0) throw new ScriptBuildError(BRANCH_MIXED_ERROR);
+      if (branchAction !== null) {
+        throw new ScriptBuildError("A script can emit at most one branch action per run. Create, switch, rebase, or merge a branch in separate scripts.");
+      }
+      branchAction = action;
+    },
+  });
   try {
     await definition.runWith(ctx, input.values);
   } catch (err) {
     throw withReports(err, reports);
   }
+  const hasSubstantiveModelEdit = steps.some((s) => !GRAPH_ONLY_COMMAND_TYPES.has(s.type));
+  const keepsChangeNote = kind !== "part" && branchAction === null && steps.length > 0 && serverReads(GRAPH_DETERMINATIONS_FEATURE);
+  if (privateNote && !keepsChangeNote) {
+    const because = !serverReads(GRAPH_DETERMINATIONS_FEATURE) && steps.length > 0 ? "this model's server doesn't keep decisions yet" : "this run saves no edits to the model";
+    throw withReports(
+      new ScriptRunError(
+        `ctx.note's privateNote is saved on the run's change note in the model, and ${because}, so it can't be kept. Leave privateNote out of this run, or put it on ctx.decisions.record({ privateNote }) in a run that edits the model.`,
+      ),
+      reports,
+    );
+  }
   const report = reports.length > 0 ? { report: reports } : {};
   const renderPart = renders.length > 0 ? { renders } : {};
+  const exportPart = exportsList.length > 0 ? { exports: exportsList } : {};
+  const actionPart = reviewActions ? { reviewActions: true as const } : {};
   const publicNotePart = publicNote ? { publicNote } : {};
+  const pendingBranch = branchAction as ScriptBranchAction | null;
+  if (pendingBranch !== null) {
+    if (steps.length > 0 || types.length > 0) throw withReports(new ScriptBuildError(BRANCH_MIXED_ERROR), reports);
+    const chosen: ScriptBranchAction = pendingBranch;
+    const defaultBranchLabel =
+      chosen.action === "create"
+        ? `Create branch "${chosen.name}"${chosen.fromRevision !== undefined ? ` from Rev ${chosen.fromRevision}` : ""}`
+        : chosen.action === "checkout"
+          ? chosen.target.toLowerCase() === "main"
+            ? "Switch to Main"
+            : `Switch to branch "${chosen.target}"`
+          : chosen.action === "rebase_from_main"
+            ? chosen.summary
+              ? `Rebase from Main: ${chosen.summary}`
+              : "Rebase current branch from Main"
+            : chosen.summary
+              ? `Propose merge: ${chosen.summary}`
+              : "Propose merge to Main";
+    return {
+      kind: "branch_action",
+      label: (label || defaultBranchLabel).slice(0, 160),
+      branchAction: chosen,
+      ...report,
+      ...publicNotePart,
+    };
+  }
   if (kind === "part") {
     if (types.length === 0) throw withReports(new ScriptRunError("The part script defined no part types."), reports);
-    return { kind: "part_types", types, ...report, ...renderPart, ...publicNotePart };
+    return { kind: "part_types", types, ...report, ...renderPart, ...exportPart, ...publicNotePart };
   }
   if (steps.length === 0) {
-    if (reports.length === 0 && renders.length === 0) throw new ScriptRunError("The script made no edits. To see values or images without editing, call ctx.report or markups.renderSheet.");
-    return { kind: "edits", label: label || (renders.length > 0 ? "Rendered sheet/view images" : "Nothing changed: reports only"), steps: 0, batches: [], ...report, ...renderPart, ...publicNotePart };
+    if (reports.length === 0 && renders.length === 0 && exportsList.length === 0) throw new ScriptRunError("The script made no edits. To see values, images, or exports without editing, call ctx.report, markups.renderSheet, or documents.exportModel.");
+    const defaultLabel =
+      exportsList.length > 0
+        ? `Requested ${exportsList.length} file export${exportsList.length === 1 ? "" : "s"}`
+        : renders.length > 0
+          ? "Rendered sheet/view images"
+          : "Nothing changed: reports only";
+    return { kind: "edits", label: label || defaultLabel, steps: 0, batches: [], ...report, ...renderPart, ...exportPart, ...publicNotePart, ...actionPart };
   }
-  const hasSubstantiveModelEdit = steps.some((s) => !GRAPH_ONLY_COMMAND_TYPES.has(s.type));
   const updatedStorybook = Boolean(publicNote) || recordedInRun.size > 0 || supersededInRun.size > 0;
   if (initialModel.settings.strictProvenance === true && hasSubstantiveModelEdit && !updatedStorybook) {
     throw withReports(
@@ -648,15 +916,11 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
   // Automatically record a concise advisory Storybook chapter in the model's provenance graph
   // whenever a mutating script provides a `publicNote` without recording/superseding an explicit
   // governing determination, so the Storybook & knowledge graph stay current without extra boilerplate.
-  if (
-    hasSubstantiveModelEdit &&
-    publicNote &&
-    recordedInRun.size === 0 &&
-    supersededInRun.size === 0 &&
-    serverReads(GRAPH_DETERMINATIONS_FEATURE)
-  ) {
+  // A `privateNote` always gets one: the change note is where the model keeps it.
+  if (keepsChangeNote && (privateNote || (hasSubstantiveModelEdit && publicNote && recordedInRun.size === 0 && supersededInRun.size === 0))) {
     const subject = inferStorybookSubject(working, touched);
-    const shortVal = (label || publicNote).replace(/\s+/g, " ").trim().slice(0, 120);
+    const why = publicNote || label || `${steps.length} edit${steps.length === 1 ? "" : "s"} by script`;
+    const shortVal = (label || why).replace(/\s+/g, " ").trim().slice(0, 120);
     let noteDetId = ctx.id("det");
     while (working.elements[noteDetId]) noteDetId = ctx.id("det");
     ctx.edit({
@@ -666,16 +930,19 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
       key: STORYBOOK_CHANGE_NOTE_KEY,
       title: (label || "Script change note").slice(0, 120),
       value: shortVal,
-      reasoning: publicNote,
-      publicNote,
+      reasoning: why,
+      ...(publicNote ? { publicNote } : {}),
+      ...(privateNote ? { privateNote } : {}),
       decidedBy: "Script",
       confidence: "medium",
     });
   }
   const impactedIds = [...modifiedOrDeleted];
+  // A shared part type's edit reaches every placed part of that type, and the decisions on them.
+  const governedIds = [...impactedIds, ...partsOfChangedTypes(initialModel, working, impactedIds).filter((id) => !modifiedOrDeleted.has(id))];
   const decisionImpacts: ScriptDecisionImpact[] =
     impactedIds.length > 0
-      ? withPackSet(input.packs, () => decisionImpactsFor(initialModel, impactedIds)).map((d) => {
+      ? withPackSet(input.packs, () => decisionImpactsFor(initialModel, governedIds)).map((d) => {
           const supersededBy = supersededInRun.get(d.id);
           return {
             id: d.id,
@@ -714,6 +981,8 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
     batches: chunkEdits(words, steps),
     ...report,
     ...renderPart,
+    ...exportPart,
+    ...actionPart,
     ...decisionImpactsPart,
     ...detailImpactsPart,
     ...publicNotePart,
@@ -795,6 +1064,11 @@ const GRAPH_ONLY_COMMAND_TYPES: ReadonlySet<string> = new Set([
   "delete_local_rules",
   "set_strict_provenance",
 ]);
+
+/** What `ctx.decisions.why` says about an id the script's reads leave out: the requirements graph only sees what the script reads. */
+function notReadWords(id: string): string {
+  return `${id} isn't in what this script reads, so nothing can be said about it. Add its kind to the script's reads (reads.kinds, such as "space" for a room) and run it again.`;
+}
 
 function resolveGraphNode(model: ModelState, target: string | NodeRef): NodeRef {
   if (typeof target !== "string") return target;

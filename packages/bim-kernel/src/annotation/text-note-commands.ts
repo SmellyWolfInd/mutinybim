@@ -22,6 +22,7 @@ import {
   type RichTextNote,
 } from "./rich-text";
 import { resolveNote } from "./text-note";
+import { applyRichTextPatch, textReplaceOpsSchema } from "./text-patch";
 
 /**
  * Commands for rich text notes on a sheet (paper mm) or in a detail view
@@ -73,7 +74,20 @@ export const textNoteCommandSchemas = [
     itemId: id,
     /** `noteContentFingerprint` of the note when editing started; refused if its words changed since. */
     expectedContent: z.string().min(1).max(64),
-    paragraphs: noteParagraphsSchema,
+    /** Full replacement paragraphs (mutually exclusive with patch fields). */
+    paragraphs: noteParagraphsSchema.optional(),
+    /** Targeted find-and-replace ops preserving run styles (bold, italic, size, list levels). */
+    replace: textReplaceOpsSchema.optional(),
+    /** Insert paragraphs at 0-based indices without resending existing paragraphs. */
+    insertParagraphs: z
+      .array(z.object({ at: z.number().int().min(0).max(500), paragraphs: noteParagraphsSchema }).strict())
+      .min(1)
+      .max(50)
+      .optional(),
+    /** Remove paragraphs by 0-based index. */
+    removeParagraphs: z.array(z.number().int().min(0).max(500)).min(1).max(50).optional(),
+    /** Append paragraphs to the end of the note without resending existing paragraphs. */
+    appendParagraphs: noteParagraphsSchema.optional(),
     textSize: size.optional(),
     lineSpacing: lineSpacingSchema.optional(),
     mask: z.boolean().optional(),
@@ -125,6 +139,9 @@ function fingerprint(text: string): string {
   }
   return a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
 }
+
+/** What every `fingerprint` looks like: 16 lowercase hex digits. */
+const FINGERPRINT_SHAPE = /^[0-9a-f]{16}$/;
 
 /** What a note says (paragraphs, or a one-line note's text, plus its default size and line spacing), as a short fingerprint. */
 export function noteContentFingerprint(el: DrawingItem): string {
@@ -259,6 +276,10 @@ export function executeTextNoteCommand(ctx: NoteCommandContext, command: TextNot
       const item = liveNote(reader, command.itemId);
       if (noteContentFingerprint(item) !== command.expectedContent) {
         const label = noteLabel(item.note?.paragraphs ?? [{ runs: [{ text: item.text ?? "" }] }], 30);
+        // Not the shape of any fingerprint: a wrong value was sent, nobody saved anything meanwhile.
+        if (!FINGERPRINT_SHAPE.test(command.expectedContent)) {
+          fail(`expectedContent "${command.expectedContent.slice(0, 20)}" isn't a note fingerprint, so the edit to "${label}" wasn't saved. Send the fingerprint of the note as you read it (noteContentFingerprint); from a script, edit the note with drafting.editNote, which reads it for you.`, [item.id]);
+        }
         return { code: "conflict", message: `Someone saved a change to "${label}" while you were editing it, so your edit wasn't saved. Your text is still in the editor: copy it, then edit the note again.`, elementIds: [item.id] };
       }
       const { space, scale } = ownerOf(reader, item.ownerId);
@@ -266,7 +287,39 @@ export function executeTextNoteCommand(ctx: NoteCommandContext, command: TextNot
       if (command.mask !== undefined && !peerReads(DRAFTING_CAD_STANDARDS_FEATURE)) {
         fail("Note background masks can't be saved yet: the model server this model is open on is an older version. Try again once it is updated.", [item.id]);
       }
-      const paragraphs = checkContent(command.paragraphs, item.id);
+      const hasPatch =
+        (command.replace && command.replace.length > 0) ||
+        (command.insertParagraphs && command.insertParagraphs.length > 0) ||
+        (command.removeParagraphs && command.removeParagraphs.length > 0) ||
+        (command.appendParagraphs && command.appendParagraphs.length > 0);
+      if (command.paragraphs !== undefined && hasPatch) {
+        fail("Pass either full paragraphs or targeted patch fields (replace, insertParagraphs, removeParagraphs, appendParagraphs), not both.", [item.id]);
+      }
+      if (
+        command.paragraphs === undefined &&
+        !hasPatch &&
+        command.textSize === undefined &&
+        command.lineSpacing === undefined &&
+        command.mask === undefined
+      ) {
+        fail("Nothing to change: pass paragraphs, a text patch (replace/appendParagraphs/insertParagraphs/removeParagraphs), or style changes.", [item.id]);
+      }
+      const nextRawParagraphs = command.paragraphs !== undefined
+        ? command.paragraphs
+        : hasPatch
+          ? applyRichTextPatch(
+              note.paragraphs,
+              {
+                ...(command.replace ? { replace: command.replace } : {}),
+                ...(command.insertParagraphs ? { insertParagraphs: command.insertParagraphs } : {}),
+                ...(command.removeParagraphs ? { removeParagraphs: command.removeParagraphs } : {}),
+                ...(command.appendParagraphs ? { appendParagraphs: command.appendParagraphs } : {}),
+              },
+              `text note "${item.id}"`,
+              [item.id],
+            )
+          : note.paragraphs;
+      const paragraphs = checkContent(nextRawParagraphs, item.id);
       const { text: _plain, ...rest } = item;
       const { mask: _oldMask, ...noteWithoutMask } = note;
       const nextMask = command.mask !== undefined ? command.mask : note.mask;

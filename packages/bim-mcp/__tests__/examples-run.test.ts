@@ -8,15 +8,21 @@
  * has what the example says it builds. Every file in the folder is in the
  * catalogue the reference serves, and the catalogue's sources are the files.
  */
+import { execFile } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { promisify } from "node:util";
 import { danglingReferences, entityCounts, exportIfc, readStep, type StepToken } from "@permitzip/bim-ifc";
-import { runNeighbours, type BimElement, type ModelState } from "@permitzip/bim-kernel";
-import { KIT_EXAMPLES, KIT_EXAMPLE_SOURCES } from "@permitzip/bim-script";
+import { lengthText, runNeighbours, type BimElement, type ModelState } from "@permitzip/bim-kernel";
+import { KIT_EXAMPLES, KIT_EXAMPLE_SOURCES, type ClashReport } from "@permitzip/bim-script";
 import { runExample, type ExampleRun } from "../src/examples";
 
 const REPO_ROOT = resolve(__dirname, "../../..");
 const DIR = resolve(__dirname, "../../bim-script/examples");
+const EXAMPLE_CLI = resolve(__dirname, "../bin/mutinybim-example.mjs");
+const runExampleCli = promisify(execFile);
 
 const ofKind = (m: ModelState, kind: string): BimElement[] => Object.values(m.elements).filter((e) => e.kind === kind);
 const field = <T>(e: BimElement | undefined, key: string): T | undefined => (e && key in e ? (e as unknown as Record<string, T>)[key] : undefined);
@@ -41,6 +47,137 @@ describe("examples: every showcase script runs through the core tools", () => {
     expect(named.map((l) => l.id)).toEqual(["level-1"]);
   }, 120_000);
 
+  it("budget reconciliation reports pinned line outcomes without applying anything", async () => {
+    const result = await run("budget-reconciliation");
+    expect(result.steps).toBe(0);
+    expect(result.model.revision).toBe(0);
+    expect(result.model.elements).toEqual({});
+    expect(result.report).toEqual([{ label: "Budget reconciliation", value: expect.objectContaining({
+      lines: expect.arrayContaining([
+        expect.objectContaining({ line: "Framing", status: "within_rounding" }),
+        expect.objectContaining({ line: "Lining", status: "missing_estimate" }),
+        expect.objectContaining({ line: "Equipment", status: "material_difference" }),
+      ]),
+      overall: expect.objectContaining({ netStatus: "incomplete", difference: null }),
+    }) }]);
+  }, 120_000);
+
+  it("inverse trig part formulas resolve both atan2 quadrants and known values on the model", async () => {
+    const result = await run("inverse-trig-part-formulas");
+    expect(result.report).toEqual([{
+      label: "Resolved inverse trig formulas (degrees)",
+      value: {
+        "inverse-trig.atan2-q1": { atan2_angle: 45, asin_angle: 30, acos_angle: 60, atan_angle: 45 },
+        "inverse-trig.atan2-q2": { atan2_angle: 135, asin_angle: 30, acos_angle: 60, atan_angle: 45 },
+      },
+    }]);
+    const parts = ofKind(result.model, "part");
+    expect(parts.map((part) => field<string>(part, "id")).sort()).toEqual(["inverse-trig.atan2-q1", "inverse-trig.atan2-q2"]);
+    const type = ofKind(result.model, "part_type").find((element) => field<string>(element, "id") === "example.inverse_trig_angle_marker");
+    expect(type).toBeDefined();
+    expect(field<{ instanceParams: readonly { name: string; formula?: string }[] }>(type, "definition")?.instanceParams)
+      .toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: "atan2_angle", formula: "atan2(atan2_y, atan2_x)" }),
+        expect.objectContaining({ name: "asin_angle", formula: "asin(asin_input)" }),
+        expect.objectContaining({ name: "acos_angle", formula: "acos(acos_input)" }),
+        expect.objectContaining({ name: "atan_angle", formula: "atan(atan2_y)" }),
+      ]));
+    expect(field<{ symbol: readonly { kind: string; to?: readonly unknown[] }[] }>(type, "definition")?.symbol)
+      .toContainEqual(expect.objectContaining({ kind: "line", to: [{ formula: "100*cos(atan2_angle)" }, { formula: "100*sin(atan2_angle)" }] }));
+  }, 120_000);
+
+  it("deliverable-matrix: reports and places only a synthetic review sheet through the core tools", async () => {
+    const result = await run("deliverable-matrix");
+    expect(result.steps).toBe(3);
+    expect(ofKind(result.model, "sheet").map((row) => field<string>(row, "number"))).toEqual(["G-992"]);
+    expect(result.label).toBe("Show the synthetic deliverable matrix");
+  }, 120_000);
+
+  it("wall-junctions CLI reports plan coverage and gable clearance, then saves both repairs", async () => {
+    const out = await mkdtemp(resolve(tmpdir(), "mutinybim-example-out-"));
+    try {
+      const { stdout } = await runExampleCli(process.execPath, [EXAMPLE_CLI, "wall-junctions", "--out", out], { cwd: REPO_ROOT, timeout: 60_000 });
+      const saved = resolve(out, "wall-junctions.model.json");
+      const model = JSON.parse(await readFile(saved, "utf8")) as ModelState;
+      expect(stdout).toContain(`saved: ${saved}`);
+      const json = stdout.match(/^wall-junctions: report [^\n]+\n([\s\S]*)$/m)?.[1];
+      expect(json).toBeDefined();
+      const report = JSON.parse(json!) as { label: string; value: ClashReport }[];
+      expect(report).toEqual([
+        { label: "Before roof extension", value: expect.objectContaining({ total: 1, by_rule: { "wall-junction-coverage": 1 } }) },
+        { label: "After roof extension", value: expect.objectContaining({ total: 0 }) },
+        { label: "Before binding each side of the ridge", value: expect.objectContaining({ total: 1, by_rule: { "wall-junction-clearance": 1 } }) },
+        { label: "After binding each side of the ridge", value: expect.objectContaining({ total: 0 }) },
+      ]);
+
+      expect(ofKind(model, "wall").map(({ id }) => id).sort()).toEqual(["wall-1", "wall-gable", "wall-gable-east"]);
+      expect(ofKind(model, "architecture.roof").map(({ id }) => id).sort()).toEqual(["roof-full", "roof-gable"]);
+      expect(ofKind(model, "determination")).toHaveLength(0);
+      expect(model.elements["wall-1"]).toMatchObject({ placement: { topSurface: { to: "roof", elementId: "roof-full" } } });
+      expect(report[0]?.value.findings?.[0]).toMatchObject({
+        elementIds: ["roof-1", "wall-1"], message: expect.stringContaining(lengthText(8 * 304.8, "imperial")),
+      });
+      expect(model.elements["roof-gable"]).toMatchObject({ form: "gable" });
+      expect(model.elements["wall-gable"]).toMatchObject({
+        end: { x: 1500, y: 10000 }, placement: { topSurface: { to: "roof", elementId: "roof-gable" } },
+        bodyProfile: expect.arrayContaining([expect.objectContaining({ atMm: 1500, topMm: 4550 })]),
+      });
+      expect(model.elements["wall-gable-east"]).toMatchObject({
+        start: { x: 1500, y: 10000 }, placement: { topSurface: { to: "roof", elementId: "roof-gable" } },
+        bodyProfile: expect.arrayContaining([expect.objectContaining({ atMm: 0, topMm: 4550 })]),
+      });
+      const clearance = report[2]?.value.findings?.[0];
+      if (!clearance || !("at" in clearance)) throw new Error("Expected the full gable clearance finding");
+      expect(clearance.elementIds).toEqual(["roof-gable", "wall-gable"]);
+      expect(clearance.message).toContain(`${lengthText(150, "imperial")} below at station ${lengthText(1500, "imperial")}`);
+      expect(clearance.at.x_ft * 304.8).toBeCloseTo(1500, 2);
+      expect(clearance.at.z_ft * 304.8).toBeCloseTo(4400, 2);
+    } finally {
+      await rm(out, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("wall-junctions adds a work note when Showcase requires strict provenance", async () => {
+    const { model, report } = await runExample(KIT_EXAMPLE_SOURCES["wall-junctions"] ?? "", {
+      repoRoot: REPO_ROOT, modelId: "wall-junctions-showcase", start: "showcase",
+    });
+    expect(model.settings.strictProvenance).toBe(true);
+    expect(ofKind(model, "determination")).toContainEqual(expect.objectContaining({
+      determination: expect.objectContaining({
+        key: "script.change_note",
+        publicNote: "Demonstrated and verified repairs for roof coverage in plan and clearance at an off-center gable ridge.",
+      }),
+    }));
+    expect(report?.map(({ value }) => (value as ClashReport).total)).toEqual([1, 0, 1, 0]);
+  }, 120_000);
+
+  it("report-only CLI prints the report without saving a model", async () => {
+    const out = await mkdtemp(resolve(tmpdir(), "mutinybim-example-report-"));
+    try {
+      const source = resolve(out, "report-only.ts");
+      await writeFile(source, `import { defineScript } from "@permitzip/bim-script";
+export default defineScript({ kind: "layout", reads: { levels: true }, parameters: {},
+  run(ctx) { ctx.report("Report only", ctx.model.levels().length); },
+});\n`);
+      const { stdout } = await runExampleCli(process.execPath, [EXAMPLE_CLI, source, "--out", out], { cwd: REPO_ROOT, timeout: 60_000 });
+      expect(stdout).toContain('"label": "Report only"');
+      expect(await readdir(out)).toEqual(["report-only.ts"]);
+    } finally {
+      await rm(out, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("door-schedule-handing: flips the saved door and puts its editable add-on field on A-103", async () => {
+    const { model, label } = await run("door-schedule-handing");
+    const door = ofKind(model, "opening").find((e) => field(e, "mark") === "DEMO-1");
+    expect(door).toMatchObject({ values: { "architecture.door_handing": "RHR" } });
+    expect(ofKind(model, "view").find((e) => field(e, "name") === "Door Schedule")).toMatchObject({ props: { scheduleV2: {
+      columns: expect.arrayContaining([expect.objectContaining({ id: "handing", path: "architecture.door_handing" })]),
+    } } });
+    expect(ofKind(model, "sheet")).toEqual(expect.arrayContaining([expect.objectContaining({ number: "A-103" })]));
+    expect(label).toBe("Flip DEMO-1 and verify the Door Schedule handing");
+  }, 120_000);
+
   it("small-office: two floors of walls, doors, windows, rooms from the walls, and a plan sheet each", async () => {
     const { model: m, label } = await run("small-office");
     expect(ofKind(m, "level")).toHaveLength(2);
@@ -53,6 +190,13 @@ describe("examples: every showcase script runs through the core tools", () => {
     expect(ofKind(m, "sheet").map((s) => field<string>(s, "number")).sort()).toEqual(["A-101", "A-102"]);
     expect(ofKind(m, "viewport")).toHaveLength(2);
     expect(label).toMatch(/^Small office/);
+  }, 120_000);
+
+  it("issue-variants: builds a synthetic review source without issuing either variant", async () => {
+    const result = await run("issue-variants");
+    expect(ofKind(result.model, "sheet").map((row) => field<string>(row, "number")).sort()).toEqual(["G-993", "G-994"]);
+    expect(ofKind(result.model, "wall")).toHaveLength(2);
+    expect(result.label).toBe("Build a synthetic source for two issue variants");
   }, 120_000);
 
   it("small-office: IFC 4.3 preserves the storeys, typed walls and room identities", async () => {

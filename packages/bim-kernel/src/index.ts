@@ -22,6 +22,7 @@ export * from "./part-model/intake-hood";
 export * from "./mounting-plane";
 export * from "./routing/flex";
 export * from "./routing/levels-across";
+export * from "./routing/end-measurement";
 export * from "./library/builtin";
 export * from "./library/refresh";
 export * from "./library/revit-convert";
@@ -30,6 +31,9 @@ export * from "./partition";
 export * from "./disciplines";
 export * from "./responsibility";
 export * from "./authorship";
+export * from "./coordination/project-intake";
+export * from "./coordination/project-template";
+export * from "./assistant-selection";
 export * from "./branches";
 export * from "./import";
 export * from "./change-orders";
@@ -53,6 +57,7 @@ export * from "./drawing/views";
 export * from "./drawing/title-block-definition";
 export * from "./drawing/title-block";
 export * from "./project-parameters";
+export * from "./construction/calendar-review";
 export * from "./annotation/keynotes";
 export * from "./drawing/insulation";
 export { FaceIndex, cellFor, planeOf, signedArea, splitHidden, type Face, type ProjPoint } from "./drawing/projection";
@@ -66,10 +71,12 @@ export * from "./commands/levels";
 export * from "./routing/types";
 export * from "./routing/rules";
 export * from "./routing/geometry";
+export * from "./routing/topology";
 export * from "./routing/commands";
 export * from "./routing/route-height";
 export * from "./routing/connect-commands";
 export * from "./routing/validate";
+export * from "./routing/route-review";
 export * from "./routing/derive";
 export * from "./routing/fittings/library";
 export * from "./routing/fittings/coefficients";
@@ -95,6 +102,7 @@ export * from "./routing/system-label";
 export * from "./routing/pipe/commands";
 export * from "./routing/system-graphics";
 export * from "./annotation/rich-text";
+export * from "./annotation/text-patch";
 export * from "./annotation/text-layout";
 export * from "./annotation/text-note";
 export * from "./annotation/text-note-commands";
@@ -151,7 +159,9 @@ export * from "./placement";
 export * from "./requirements";
 export * from "./balance";
 export * from "./spaces";
+export { previewWallGapRepair, type WallGapEnd, type WallGapRepairPreview } from "./spaces/wall-gap-repair";
 export * from "./surfaces";
+export { flatSlabTopOffsetMm } from "./placement/slab-top";
 export * from "./blocks";
 export * from "./questions";
 export * from "./submittals";
@@ -171,6 +181,9 @@ export * from "./ceilings/types";
 export * from "./ceilings";
 export * from "./qto/types";
 export * from "./qto";
+export * from "./drawing/issue-variants";
+export * from "./drawing/deliverable-matrix";
+export * from "./drawing/deliverable-approval";
 // Authoring helpers for add-ons: field-provider writers and readers, form-schedule grids, room-outline geometry.
 export { pushTo } from "./collections";
 export * as fieldProviderSupport from "./fields/providers/support";
@@ -232,6 +245,8 @@ export { planGraphicsOf, planGraphicsContext, graphicSegments } from "./drawing/
 // sheet sets, schedule edit steps, library views and the round's peer feature ids.
 export * from "./routing/connect-into";
 export * from "./part-model/schema-2";
+// Part model schema 3: bodies, joints and closures (a part that moves), with every schema version's union and guards.
+export * from "./part-model/schema-3";
 export * from "./commands/sheet-sets";
 export * from "./commands/document-steps";
 export * from "./contract-features";
@@ -252,3 +267,41 @@ export * from "./materials";
 // Sheet review markups: non-printing felt-tip marker & highlighter ink on sheets (`documents:sheet_markups`).
 export * from "./annotation/markups";
 export * from "./annotation/markup-commands";
+// Station-elevation profile views (`views:profile`), graphic scale bars, and survey/plan annotation primitives.
+export * from "./drawing/profile-view";
+export * from "./drawing/scale-bar";
+export * from "./annotation/survey-primitives";
+// Async analysis-run metadata, deterministic fingerprinting, and O(touched) staleness (#306).
+export * from "./analysis";
+// Generic 1D/2D piecewise-linear lookup tables (`TableLookup`).
+export * from "./math/table-lookup";
+export * from "./drawing/reviewed-title-block";
+export * from "./drawing/audience-issue";
+export * from "./drawing/external-plot";
+// Unified Record Bedrock: typed cross-record links, party-scoped private notes, universal evidence, PE-issued deliverables & unified Storybook.
+export * from "./graph/record-bedrock";
+export * from "./graph/audience-projection";
+export * from "./graph/model-diff";
+export * from "./drawing/sheet-impact";
+export * from "./graph/unified-storybook";
+export { recordValidityOf, registerBedrockRelianceSources } from "./validity/record-reliance";
+export * from "./coordination/technical-room-fit";
+// Field-level 3-way merge, conflict resolution & command/proposal rebase primitives.
+export { threeWayMerge, resolveThreeWayMerge, landMergePart, mergeParts, partDeltaDigest } from "./branches/merge";
+export type {
+  ConnectionChanges,
+  ElementAt,
+  LandingPlan,
+  MergeConflict,
+  MergeConflictKind,
+  MergeFieldConflict,
+  MergePart,
+  MergeProposal,
+  MergeResolution,
+  MergeWrite,
+  PartVerdict,
+  PartWait,
+  ThreeWayMerge,
+} from "./branches/merge-types";
+export * from "./branches/rebase";
+export * from "./branches/history-graph";

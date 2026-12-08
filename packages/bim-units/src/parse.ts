@@ -14,7 +14,8 @@ import { UNITS } from "./units";
  */
 
 const STATION = /^([+-]?)(\d+)\+(\d+(?:\.\d+)?)$/;
-const FEET_INCHES = /^([+-]?)(\d+(?:\.\d+)?)\s*(?:'|ft\.?|feet|foot)\s*(?:-\s*)?(?:(\d+(?:\.\d+)?)?\s*(?:(\d+)\/(\d+))?\s*(?:"|in\.?|inch|inches)?)?$/;
+// Whole inches end at a space, the inch mark or the end, never inside a number: in 5' 13/16" the inches are 13/16, not 1 and 3/16.
+const FEET_INCHES = /^([+-]?)(\d+(?:\.\d+)?)\s*(?:'|ft\.?|feet|foot)\s*(?:-\s*)?(?:(?:(\d+(?:\.\d+)?)(?![\d./]))?\s*(?:(\d+)\/(\d+))?\s*(?:"|in\.?|inch|inches)?)?$/;
 const INCHES = /^([+-]?)(?:(\d+(?:\.\d+)?)\s+)?(?:(\d+(?:\.\d+)?)|(\d+)\/(\d+))\s*(?:"|in\.?|inch|inches)$/;
 const NUMBER = /^([+-]?)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)(?:[eE]([+-]?\d+))?(?:\s+(\d+)\/(\d+)|\/(\d+))?\s*(.*)$/;
 
@@ -32,9 +33,10 @@ function fraction(num: string | undefined, den: string | undefined): number {
 function lengthSpecial(text: string, profile: DisplayProfile | undefined): number | null {
   const station = STATION.exec(text);
   if (station) {
-    const metric = profile ? ["m", "km", "mm", "cm"].includes(displayUnit("length", profile)) : false;
+    const lengthUnit = profile ? displayUnit("length", profile) : "ft";
+    const metric = ["m", "km", "mm", "cm"].includes(lengthUnit);
     const value = Number(station[2]) * (metric ? 1000 : 100) + Number(station[3]);
-    const si = toSI(value, metric ? "m" : "ft");
+    const si = toSI(value, metric ? "m" : lengthUnit === "ftUS" ? "ftUS" : "ft");
     return station[1] === "-" ? -si : si;
   }
   const fi = FEET_INCHES.exec(text);

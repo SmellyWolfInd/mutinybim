@@ -12,7 +12,7 @@
 export { PACK_CONTRACT_VERSION, RESERVED_PACK_NAMESPACES, PackDefinitionError, contribute, defineExtensionPoint, definePack, satisfies, type Contribution, type ErasedContribution, type ExtensionPoint, type Pack, type PackManifest, type PackRequirement, BUILTIN_PACK_SET, PackSet, PackSetError, resolvePackPins, type PackPin, type PackSetOptions, type PointContributor, activePackSet, bindModelPacks, modelPackSet, unbindModelPacks, withModelPacks, withPackSet, type FirstPartyPackId, AGENT_TOOL_POINT, agentToolNameProblem, type AgentToolDescriptor, type AgentToolTarget, type JsonSchemaObject, PACK_READ_POINT, type PackReadDef, COMMAND_BUILDER_POINT, FIRST_PARTY_TOOL_PREFIX, HOST_RESERVED_TOOL_INPUT_KEYS, isPackRefusal, reservedToolInputProblem, type BuiltCommand, type CommandBuilderDef, type PackRefusal, FIRST_PARTY_PACK_IDS, FIRST_PARTY_MANIFESTS, ELECTRICAL_MANIFEST, PLUMBING_GAS_MANIFEST, MECHANICAL_MANIFEST, FIRE_PROTECTION_MANIFEST, firstPartyStoredOwner, firstPartyPackName, installFirstPartyPacks, installedFirstPartyPacks, keepsBareIds, packNotLoadedMessage } from "@permitzip/bim-kernel/packs";
 
 // Round 6 (contract 1.3.0): the points our trades plug in at, so any trade can.
-export { COMMAND_POINT, type PackCommand, type PackCommandDef, type KernelCommand, OUTDOOR_AIR_READER_POINT, type VentilationReader, PRESSURE_TARGET_POINT, type PressureTargetRow, type PressureTargetSource, DRAWN_SOURCE_POINT, type DrawnSourceRow, type DrawnSourceCheck, NETWORK_COUPLING_POINT, type NetworkCouplingDef, type CouplingCarry, FIELD_PROVIDER_POINT, FIELD_PROVIDER_DEFAULT_RANK, type FieldProviderRow, type FieldProvider, DIAGRAM_GRAPH_POINT, type DiagramGraphDef, type DiagramGraph, type DiagramNode, BLOCK_HOP_POINT, BLOCK_DEPENDENCY_POINT, type BlockHopDef, type BlockDependencyDef, FORM_SCHEDULE_POINT, type FormScheduleDef, FIELD_RESOLVER_POINT, type FieldResolverDef, type FieldPathInfo, type ResolvedField, type FieldOptions, TAG_STYLE_PRESET_POINT, type TagStylePresetRow, type TagStylePreset, TAG_FIELD_ALIAS_POINT, type TagFieldAliasRow, POSITION_POLICY_POINT, type PositionPolicyDef, BLOCK_TABLE_POINT, type BlockTableDef, type EvaluatedForm, type FormScheduleDefinition, type ExecuteResult, type CommandContext } from "@permitzip/bim-kernel";
+export { COMMAND_POINT, type PackCommand, type PackCommandDef, type KernelCommand, OUTDOOR_AIR_READER_POINT, type VentilationReader, PRESSURE_TARGET_POINT, type PressureTargetRow, type PressureTargetSource, DRAWN_SOURCE_POINT, type DrawnSourceRow, type DrawnSourceCheck, NETWORK_COUPLING_POINT, type NetworkCouplingDef, type CouplingCarry, FIELD_PROVIDER_POINT, FIELD_PROVIDER_DEFAULT_RANK, type FieldProviderRow, type FieldProvider, DIAGRAM_GRAPH_POINT, type DiagramGraphDef, type DiagramGraph, type DiagramNode, BLOCK_HOP_POINT, BLOCK_DEPENDENCY_POINT, type BlockHopDef, type BlockDependencyDef, FORM_SCHEDULE_POINT, type FormScheduleDef, type FormScheduleViewName, FIELD_RESOLVER_POINT, type FieldResolverDef, type FieldPathInfo, type ResolvedField, type FieldOptions, TAG_STYLE_PRESET_POINT, type TagStylePresetRow, type TagStylePreset, TAG_FIELD_ALIAS_POINT, type TagFieldAliasRow, POSITION_POLICY_POINT, type PositionPolicyDef, BLOCK_TABLE_POINT, type BlockTableDef, type EvaluatedForm, type FormScheduleDefinition, type ExecuteResult, type CommandContext } from "@permitzip/bim-kernel";
 export { PART_TYPE_POINT, type BuiltinPartTypeRow, type LibraryEntry, type PackCommandTypes, type TypedPackCommand } from "@permitzip/bim-kernel";
 export { PREVIEW_CALC_POINT, SOURCE_SUPPLY_POINT, type SourceSupply, type SourceSupplyRow } from "@permitzip/bim-calc";
 
@@ -179,3 +179,70 @@ export { DOCUMENTS_SHEET_SETS_FEATURE, SCHEDULES_EDIT_STEPS_FEATURE, WALLS_TOP_C
 export { STARTER_ELEMENT_TYPE_POINT, type StarterElementTypeRow } from "@permitzip/bim-kernel";
 export { SURFACE_FACE_POINT, SURFACE_FACE_ROLES, WALLS_SURFACE_BINDING_FEATURE, surfaceFaceRow, type SurfaceFaceRow, type SurfaceFaceRole, type FacePair } from "@permitzip/bim-kernel";
 export { MATERIAL_POINT, MATERIAL_ID_KEY, MATERIAL_PATTERNS, MATERIAL_CUT_HATCHES, MATERIAL_SURFACE_HATCHES, allMaterials, materialOf, parseHexColor, materialCutGrey, resolveElementMaterial, type MaterialDef, type MaterialPattern, type MaterialCutHatch, type MaterialSurfaceHatch } from "@permitzip/bim-kernel";
+// Terrain surface queries, 3D mesh solids, station-elevation profile views, multi-port gravity inverts, crossings, cover depth, and service handoffs.
+export {
+  SITE_CRS_FEATURE,
+  VIEW_PROFILE_FEATURE,
+  siteOf,
+  type SiteCrs,
+  type SiteBenchmark,
+  type KindSurfaceQueryFace,
+  type SurfaceEvaluator,
+  type SurfaceSample,
+  type SurfaceBoundsMm,
+  type SurfaceSlope,
+  type SurfaceQueryOptions,
+  querySurfaceElevation,
+  sampleSurfaceAlongPath,
+  START_INVERT_KEY,
+  END_INVERT_KEY,
+  VERTICAL_OFFSET_KEY,
+  OUTER_DIAMETER_KEY,
+  findRunCrossings,
+  evaluateCrossingClearances,
+  crossingProfileProjections,
+  evaluateRunCoverDepth,
+  resolveServiceHandoffs,
+  transferQuantitiesAcrossHandoffs,
+  type GravityEdgeInverts,
+  type RunCrossing,
+  type RunCrossingOptions,
+  type CrossingClearanceRules,
+  type CrossingClearanceViolation,
+  type CrossingProfileProjection,
+  type RunCoverDepthResult,
+  type CoverDepthOptions,
+  type ServiceHandoff,
+  type ServiceHandoffOptions,
+  type ProfileViewSpec,
+  type ProfileSeries,
+  type ProfileStructureMarker,
+  type ProfileRunSegment,
+  type ProfileCrossingMarker,
+  type ProfileBandRow,
+  ENGINEERING_SCALES,
+  engineeringScaleLabel,
+  dualScaleLabel,
+  drawGraphicScaleBar,
+  spotElevationPrimitives,
+  slopeArrowPrimitives,
+  segmentBearingDistance,
+  arcCurveSummary,
+  inlineTextLinePrimitives,
+  hatchPolygonPrimitives,
+  CHART_KIND_POINT,
+  chartKind,
+  chartKinds,
+  type ChartKind,
+  type ChartData,
+  type ChartAxis,
+  type ChartSeries,
+  type ChartMarker,
+  lookupTable1D,
+  lookupTable2D,
+  type LookupPoint,
+  type Table1DResult,
+  type Table2DColumn,
+  type TableLookupOptions,
+  type TableOutOfRange,
+} from "@permitzip/bim-kernel";

@@ -8,6 +8,8 @@ import { MARKUP_COLOR_SWATCHES } from './markup-tools'
 
 interface Props {
   readonly item: DrawingItem
+  readonly geometry?: { readonly before: boolean; readonly after: boolean }
+  readonly onCompare3D?: () => void
   readonly canEdit: boolean
   readonly blockedReason: string
   readonly onUpdate: (patch: { readonly status?: MarkupStatus; readonly color?: string; readonly widthMm?: number; readonly tool?: MarkupTool }) => void
@@ -21,7 +23,7 @@ const STATUS_OPTIONS: ReadonlyArray<{ readonly value: MarkupStatus; readonly lab
 ]
 
 /** Right-rail inspector when a single sheet review markup stroke is selected. */
-export function MarkupProperties({ item, canEdit, blockedReason, onUpdate, onDelete }: Props) {
+export function MarkupProperties({ item, geometry, onCompare3D, canEdit, blockedReason, onUpdate, onDelete }: Props) {
   const spec = item.markup
   if (!spec) return null
   const tool = spec.tool ?? 'marker'
@@ -55,6 +57,19 @@ export function MarkupProperties({ item, canEdit, blockedReason, onUpdate, onDel
           </div>
           {spec.addressedNote}
         </div>
+      )}
+
+      {(geometry?.before || geometry?.after) && (
+        <p className="text-pretty text-muted-foreground" data-testid="redline-geometry-key">
+          {geometry.before && geometry.after ? 'Dashed lines show the previous geometry. Solid highlighted lines show the applied geometry.'
+            : geometry.before ? 'Dashed lines show the previous geometry.' : 'Solid highlighted lines show the applied geometry.'}
+        </p>
+      )}
+
+      {onCompare3D && (
+        <Button type="button" size="sm" variant="outline" onClick={onCompare3D}>
+          Compare change in 3D
+        </Button>
       )}
 
       <div className="flex flex-col gap-1.5">

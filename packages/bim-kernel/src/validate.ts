@@ -2,7 +2,7 @@ import { fineLengthText, lengthText, unitSystemOf, type UnitSystem } from "./dis
 import { lineJoinRow } from "./joins/contract";
 import { distance, planWidth } from "./geometry";
 import { KernelError, anchorOf, connectorPointUnlessKept, wallLength } from "./model";
-import { deriveNetwork, establishedFacts, factsPackSet, knownConsistent, knownIssues, knownNetworkOf, knownValid, networkOf, registerColdFacts, registerFactsTranslation, sameTopology, sortBy, type NetworkIndex } from "./network";
+import { deriveNetwork, establishedFacts, factsPackSet, knownConsistent, knownIssues, knownNetworkOf, knownValid, markKnownIssues, networkOf, registerColdFacts, registerFactsTranslation, sameTopology, sortBy, type NetworkIndex } from "./network";
 import { buildLedger, carryPointReads, detachedPointIndex, hasPointReads, hasUsablePointReads, installPointIndex, noteColdPass, recordInto, seedSparseLedger, settlePointReads, updateLedger, validLedger, withoutPackSetRecorder, type DetachedPointIndex, type Ledger, type UnitChecks } from "./validate-ledger";
 import { registerRevisionCarry } from "./revision-carry";
 import type { PackSet } from "./packs/set";
@@ -15,10 +15,12 @@ import { elementKindTable } from "./registry/element-kind-point";
 import { connectorEndsTable, type ConnectorEndsTable } from "./kinds/ends";
 import { hostedAt, type HostedAt } from "./kinds/hosted";
 import { storedField } from "./kinds";
-import { elementSlots } from "./store";
-import { asElementId, type BimElement, type Connection, type ElementId, type ModelState, type Profile } from "./types";
+import { elementSlots, elementsOfKind } from "./store";
+import { asElementId, type BimElement, type Connection, type ElementId, type ModelState, type PartInstance, type Profile } from "./types";
 import type { KernelErrorCode } from "./model";
-import { instanceValueIssues, partTypeIssues } from "./parts";
+import { instanceValueIssues, partTypeIssues, partValuesIssue, type PartTypeDefinition } from "./parts";
+import { isPartModel3 } from "./part-model/schema-3";
+import { canonicalJson } from "./canonical";
 import { routingIssues, routingNeighbours } from "./routing/validate";
 import { serviceIssues } from "./connections/validate";
 import { serviceNeighbours } from "./connections/model";
@@ -124,7 +126,7 @@ function buildingIssues(el: BimElement, issues: ValidationIssue[], get: ElementL
       for (const ref of el.viewIds) if (!get(ref)) missing(issues, el, ref, "places view");
       return;
     case "part_type": {
-      const first = partTypeIssues(el.definition)[0];
+      const first = partTypeIssues(el.definition, units)[0];
       if (first) issues.push({ code: "invalid_value", message: `${el.definition.typeName}: ${first.message}`, elementIds: [el.id] });
       return;
     }
@@ -727,6 +729,34 @@ const UNIT_CHECKS: UnitChecks<ValidationIssue> = {
 /** Each known issue list's ledger: what produced it, check by check (keyed by the list a model's facts hold). */
 const ledgers = new WeakMap<readonly ValidationIssue[], Ledger<ValidationIssue>>();
 
+/** Refresh the open issue messages after changing reporting settings only, preserving derivation facts. */
+export function refreshValidationMessages(prior: ModelState, after: ModelState): readonly ValidationIssue[] {
+  const known = issuesOf(prior);
+  const consistent = knownConsistent(prior, () => isFullyDerived(prior));
+  let issues = known;
+  if (known.length > 0) {
+    const ledger = ledgers.get(known);
+    const refreshed = ledger && ledger.connections === prior.connections && ledger.settings === prior.settings
+      ? seedSparseLedger(after, UNIT_CHECKS, {
+        elements: [...ledger.byElement.keys()],
+        connectionsAt: [...ledger.byConnection.keys()].map((connection) => connection.a.elementId),
+        allConnections: false,
+        groups: [...ledger.byGroup.keys()],
+        allGroups: false,
+        whole: ledger.whole !== null,
+      })
+      : null;
+    if (refreshed) {
+      ledgers.set(refreshed.issues, refreshed);
+      issues = refreshed.issues;
+    } else {
+      issues = issuesOf(after);
+    }
+  }
+  markKnownIssues(after, issues, consistent);
+  return issues;
+}
+
 /** `sparse`: a sparse ledger may answer (an edit made by a command, which `firstIssueAfter`'s rule bounds). */
 function ledgerOf(model: ModelState, sparse: boolean): Ledger<ValidationIssue> {
   const known = issuesOf(model);
@@ -771,6 +801,37 @@ function issuesAfter(prior: ModelState, after: ModelState, changed: readonly Ele
  * is `prior` with the edit's connection changes (what `firstIssueAfter`
  * compares against); `after` differs from it only in `changed`.
  */
+/**
+ * The first placed part an edit leaves unable to stand as its values say or to make its type's travel
+ * (`partValuesIssue`), or null. It reads the edit's result, whatever wrote it (a command, an undo or a redo, an import),
+ * so a replica applying the accepted revision gets a pose its mechanism takes. Checked: every placed part the edit
+ * changed, and every placed part of a part type it changed that moves (bodies and joints, or a travel), found in one pass
+ * over the parts whatever the number of types; each type and set of values is asked once. A type that doesn't move costs
+ * nothing.
+ */
+export function placedPoseIssue(model: ModelState, changed: readonly ElementId[]): ValidationIssue | null {
+  const moving = (def: PartTypeDefinition): boolean => (def.model !== undefined && isPartModel3(def.model)) || (def.positions ?? []).some((p) => p.role === "travel" && p.sweep !== undefined);
+  const parts: PartInstance[] = [];
+  const types = new Set<string>();
+  for (const id of changed) {
+    const el = model.elements[id];
+    if (el?.kind === "part") parts.push(el);
+    else if (el?.kind === "part_type" && moving(el.definition)) types.add(id);
+  }
+  if (types.size > 0) for (const el of elementsOfKind(model.elements, "part")) if (types.has(el.typeId)) parts.push(el);
+  const units = unitSystemOf(model.settings);
+  const asked = new Map<string, string | null>();
+  for (const el of parts) {
+    const type = model.elements[el.typeId];
+    if (el.planned !== undefined || type?.kind !== "part_type" || !moving(type.definition)) continue;
+    const key = `${el.typeId}\u0000${canonicalJson(el.values)}`;
+    if (!asked.has(key)) asked.set(key, partValuesIssue(type.definition, el.values, units));
+    const why = asked.get(key);
+    if (why) return { code: "invalid_value", message: `${el.mark || type.definition.typeName}: ${why}`, elementIds: [el.id] };
+  }
+  return null;
+}
+
 export function checkEdit(prior: ModelState, base: ModelState, after: ModelState, changed: readonly ElementId[], touched: readonly ElementId[] = changed): EditCheck {
   if (issuesOf(prior).length === 0) return { refusal: firstIssueAfter(base, after, changed), open: [] };
   // `after` is fully derived; compare it with the prior model as derivation leaves it (a head loaded cold may hold stale positions).

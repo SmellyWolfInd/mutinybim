@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { canonicalJson } from "./canonical";
+import { unitSystemOf } from "./display-units";
 import { round, roundVec } from "./geometry";
 import { TrackedReader, requireKind } from "./model";
 import { networkOf } from "./network";
@@ -14,15 +15,18 @@ import {
   paramValueSchema,
   partTypeDefinitionSchema,
   partTypeIssues,
+  type ParamDef,
 } from "./parts";
 import { GLOBAL_PARTITION, disciplineSchema } from "./partition";
 import { downgradeShippedBuiltinEndTypes } from "./services/write-gate";
-import { authoredFieldValue, finish, refuse, type AuthoredWrite, type ExecuteResult, type IntentPredicate } from "./command-core";
+import { authoredFieldValue, finish, refuse, withReportingSettings, type AuthoredWrite, type ExecuteResult, type IntentPredicate } from "./command-core";
 import { elementKindTable, type ElementKindItem, type ElementKindValue } from "./registry/element-kind-point";
 import { kindRowOf, storedField, writeKindValue } from "./kinds";
 import { isEmptyStarterLevel } from "./commands/levels";
+import { applyTextReplaces, textReplaceOpsSchema } from "./annotation/text-patch";
 import {
   asElementId,
+  readModelSettings,
   type BimElement,
   type Connection,
   type ElementId,
@@ -36,7 +40,7 @@ import {
 import type { Changeset } from "./changeset";
 import type { MergeWrite } from "./branches/merge-types";
 import { RunPropagator, carryConnectedRuns } from "./routing/propagate";
-import { applyRunDelete, planRunDelete, runDependents, runsReferencing } from "./routing/delete";
+import { applyRunDelete, expandOrphanedFittings, planRunDelete, runDependents, runsReferencing } from "./routing/delete";
 import { runLabel } from "./routing/validate";
 import { organizationUsers } from "./organization/commands";
 import { applyServiceDelete, planServiceDelete } from "./connections/delete";
@@ -48,6 +52,9 @@ import { isKernelElementKind } from "./registry/element-kinds";
 import { MAX_CURB_MM, PARTS_WALL_FACE_HOST_FEATURE, partHostSchema, partsHostedOn, resolveMovedWallFacePart, wallFaceFrame } from "./spatial";
 import { peerReads } from "./elements/feature";
 import { documentIndex } from "./commands/views";
+import { fieldText } from "./fields/resolver";
+import { DOCUMENT_FIELDS } from "./document-fields";
+import { boundScheduleViewRenames } from "./schedules/bound-view-name";
 import { PART_MOUNTS, type PartMount } from "./part-mount";
 import { INTAKE_KINDS, INTAKE_LABELS, takesIntake, type IntakeChoice } from "./part-model/intake-hood";
 import { onMountingPlane } from "./mounting-plane";
@@ -129,6 +136,8 @@ export const partCommandSchemas = [
     /** null clears a value back to the type's value or default. */
     /** Type parameter names. A pack parameter (`civil.invert_elevation`) is refused with a pointer: it is set with set_element_values. */
     values: z.record(z.union([z.string().regex(PARAM_NAME), z.string().regex(PACK_PARAMETER_KEY)]), z.union([paramValueSchema, z.null()])).optional(),
+    /** Targeted find-and-replace on existing string parameters (schedule cells, notes, serves, sequences) without resending the whole string. */
+    textReplace: z.record(z.union([z.string().regex(PARAM_NAME), z.string().regex(PACK_PARAMETER_KEY)]), textReplaceOpsSchema).optional(),
     mark: z.string().max(40).optional(),
     /** Instance scope: turn the part over or onto its side ("as_drawn" puts it back). Disconnect its runs first. */
     mount: z.enum(["as_drawn", ...PART_MOUNTS]).optional(),
@@ -204,6 +213,8 @@ export interface CommandContext {
   readonly mergeLanding?: MergeLanding;
   /** `import_elements` only: one chunk of a linked model's converted records, from the model server's own conversion (import/apply.ts). */
   readonly importLanding?: { readonly records: readonly BimElement[] };
+  /** Exact determination input read by the host after its human publication approval. */
+  readonly privateNotePublication?: { readonly revision: number; readonly privateNote: string; readonly publicNote: string };
   /** Explicit determination ids acknowledged/overridden for this command when `model.settings.strictProvenance` is enabled. */
   readonly overrideDeterminationIds?: readonly string[];
 }
@@ -321,7 +332,7 @@ function partTypeFor(reader: TrackedReader, working: Record<string, BimElement>,
   if (!command.partType) {
     refuse("element_not_found", `Part type ${command.typeId} isn't in this model yet; send its definition with the ${verb === "place" ? "placement" : "plan"} to add it`, [typeId]);
   }
-  const first = partTypeIssues(command.partType)[0];
+  const first = partTypeIssues(command.partType, unitSystemOf(reader.model))[0];
   if (first) refuse("invalid_value", `${command.partType.typeName}: ${first.message}`, [typeId]);
   const type: PartTypeElement = { id: typeId, kind: "part_type", version: 0, authoredRev: {}, partition: GLOBAL_PARTITION, definition: command.partType };
   working[typeId] = type;
@@ -633,6 +644,19 @@ function planDelete(reader: TrackedReader, requested: readonly ElementId[], poli
     const h = holders(removed);
     if (h.size > 0) for (const member of membersOf(model, h)) if (!removed.has(member)) blocking.add(member);
   }
+  // Annotations pointing at a deleted target cannot outlive it (otherwise they render as orphaned "?").
+  // They follow the target out on any non-blocking delete rather than blocking removal on refuse/disconnect.
+  if (blocking.size === 0) {
+    const docs = documentIndex(model);
+    for (const id of [...removed]) {
+      for (const tag of docs.tagsByElement.get(id) ?? []) {
+        if (!removed.has(tag.id)) {
+          removed.add(tag.id);
+          reader.get(tag.id);
+        }
+      }
+    }
+  }
   const connections = new Map<string, Connection>();
   for (const id of removed) for (const c of net.connectionsOf(id)) connections.set(c.id, c);
   return { removed, connections: [...connections.values()], blocking: [...blocking] };
@@ -650,7 +674,7 @@ function deleteElements(model: ModelState, command: Extract<PartCommand, { type:
       refuse("invalid_value", `${el.name} is the model's only level, and everything is drawn on a level. Add another level first, then delete this one (or rename it)`, [el.id]);
     }
   }
-  const runPlan = planRunDelete(reader, plan.removed);
+  let runPlan = planRunDelete(reader, plan.removed);
   const servicePlan = planServiceDelete(reader, plan.removed);
   const cutsOutside = [
     ...plan.connections.filter((c) => !plan.removed.has(c.a.elementId) || !plan.removed.has(c.b.elementId)),
@@ -666,6 +690,19 @@ function deleteElements(model: ModelState, command: Extract<PartCommand, { type:
     if (command.policy === "refuse" && cutsOutside.length > 0) what.push(plural(cutsOutside.length, "connection"));
     const options = command.policy === "refuse" ? "Delete them too, or cut the connections and keep the rest" : "Delete them too";
     refuse("has_dependents", `Nothing deleted: this would leave ${what.join(" and ")} pointing at nothing. ${options}.`, [...plan.blocking, ...ids]);
+  }
+  const prunedFittings = expandOrphanedFittings(reader, plan.removed, runPlan.cuts);
+  if (prunedFittings.length > 0) {
+    const docs = documentIndex(model);
+    for (const id of prunedFittings) {
+      for (const tag of docs.tagsByElement.get(id) ?? []) {
+        if (!plan.removed.has(tag.id)) {
+          plan.removed.add(tag.id);
+          reader.get(tag.id);
+        }
+      }
+    }
+    runPlan = planRunDelete(reader, plan.removed);
   }
   const working = draftElements(model.elements);
   for (const id of plan.removed) delete working[id];
@@ -683,10 +720,29 @@ function deleteElements(model: ModelState, command: Extract<PartCommand, { type:
   // Runs: cut links to what stays; cascade caps the run ends it leaves open. Trunks stay whole when a branch goes.
   const runs = applyRunDelete(working, runPlan, command.policy === "cascade");
   const served = applyServiceDelete(reader, working, plan.removed, servicePlan);
+  // Disconnect keeps a zone whose serving unit goes, so the zone must stop naming that unit.
+  const unservedZones: ElementId[] = [];
+  if (command.policy === "disconnect") {
+    for (const el of elementsOfKind(model.elements, "zone")) {
+      if (plan.removed.has(el.id)) continue;
+      // Start from the working copy, which earlier steps may already have written to.
+      const current = working[el.id];
+      if (current?.kind !== "zone" || !current.servedBy || !plan.removed.has(current.servedBy)) continue;
+      // Record the zone's version in the commit's read set, as the other rewrites above do.
+      reader.get(el.id);
+      const { servedBy: _gone, ...rest } = current;
+      working[el.id] = rest;
+      unservedZones.push(el.id);
+    }
+  }
   // Parts that stood on a deleted slab stay where they are; their host now names a slab that is gone.
   const stranded = partsHostedOn(model, plan.removed);
-  const summary = [...runs.summary, ...(stranded.length > 0 ? [`${plural(stranded.length, "part")} stood on it and now ${stranded.length === 1 ? "has" : "have"} nothing under ${stranded.length === 1 ? "it" : "them"}`] : [])];
-  return finish(reader, working, [...runs.touched, ...served, ...sheetsTouched], [], NO_INTENTS, { removedIds: [...plan.removed], removedConnections: plan.connections, ...(summary.length > 0 ? { summary } : {}) });
+  const summary = [
+    ...runs.summary,
+    ...(prunedFittings.length > 0 ? [`Pruned ${plural(prunedFittings.length, "orphaned fitting")}`] : []),
+    ...(stranded.length > 0 ? [`${plural(stranded.length, "part")} stood on it and now ${stranded.length === 1 ? "has" : "have"} nothing under ${stranded.length === 1 ? "it" : "them"}`] : []),
+  ];
+  return finish(reader, working, [...runs.touched, ...served, ...sheetsTouched, ...unservedZones], [], NO_INTENTS, { removedIds: [...plan.removed], removedConnections: plan.connections, ...(summary.length > 0 ? { summary } : {}) });
 }
 
 function mergeValues(
@@ -701,29 +757,110 @@ function mergeValues(
   return next;
 }
 
+/**
+ * A schedule view whose name still follows the name its add-on gives a new
+ * one is renamed in this same edit when that subject's name changes, so the
+ * Views list and the schedule stay one name. A view someone named by hand is
+ * not one of these and is left alone.
+ */
+function renameBoundScheduleViews(reader: TrackedReader, working: Record<string, BimElement>, elementId: ElementId, previousName: string, authored: AuthoredWrite[]): { ids: ElementId[]; summary: string[] } {
+  const nextName = fieldText(working, elementId, "name").trim();
+  if (!previousName || !nextName || previousName.toLowerCase() === nextName.toLowerCase()) return { ids: [], summary: [] };
+  const ids: ElementId[] = [];
+  const summary: string[] = [];
+  for (const step of boundScheduleViewRenames(working, elementId, previousName)) {
+    const seen = reader.find(step.viewId);
+    const view = working[step.viewId];
+    if (seen?.kind !== "view" || view?.kind !== "view" || view.deleted) continue;
+    const from = view.name;
+    working[step.viewId] = { ...view, name: step.name };
+    authored.push({ elementId: step.viewId, field: DOCUMENT_FIELDS.name, value: step.name });
+    ids.push(step.viewId);
+    summary.push(`${from} is now ${step.name}`);
+  }
+  return { ids, summary };
+}
+
+function paramLabelFromName(name: string): string {
+  const words = name.replace(/_/g, " ").trim();
+  return words.length === 0 ? name : words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function compatibleParamDef(def: ParamDef, value: ParamValue): boolean {
+  if (def.formula) return false;
+  if (typeof value === "number") return def.kind === "number" || def.kind === "length" || def.kind === "angle";
+  if (typeof value === "boolean") return def.kind === "boolean";
+  return def.kind === "text" || (def.kind === "choice" && (!def.choices || def.choices.includes(value)));
+}
+
+function peerTypeParamDef(elements: ModelState["elements"], category: string, name: string, value: ParamValue): ParamDef | null {
+  let fallback: ParamDef | null = null;
+  for (const pt of elementsOfKind(elements, "part_type")) {
+    const found = pt.definition.typeParams.find((p) => p.name === name);
+    if (!found || !compatibleParamDef(found, value)) continue;
+    const copy: ParamDef = {
+      name: found.name,
+      label: found.label,
+      kind: found.kind,
+      ...(found.unit !== undefined ? { unit: found.unit } : {}),
+      ...(found.choices !== undefined ? { choices: [...found.choices] } : {}),
+      ...(found.min !== undefined ? { min: found.min } : {}),
+      ...(found.max !== undefined ? { max: found.max } : {}),
+    };
+    if (pt.definition.category === category) return copy;
+    if (!fallback) fallback = copy;
+  }
+  return fallback;
+}
+
+function inferredTypeParamDef(name: string, value: ParamValue): ParamDef {
+  const kind: ParamDef["kind"] = typeof value === "number" ? "number" : typeof value === "boolean" ? "boolean" : "text";
+  return { name, label: paramLabelFromName(name), kind };
+}
+
 function setParameters(model: ModelState, command: Extract<PartCommand, { type: "set_parameters" }>): ExecuteResult {
   const reader = new TrackedReader(model);
   const el = reader.get(asElementId(command.id));
-  const changes = command.values ?? {};
-  const packKey = Object.keys(changes).find((k) => PACK_PARAMETER_KEY.test(k));
+  const rawValues = command.values ?? {};
+  const textReplace = command.textReplace ?? {};
+  const allKeys = [...Object.keys(rawValues), ...Object.keys(textReplace)];
+  const packKey = allKeys.find((k) => PACK_PARAMETER_KEY.test(k));
   if (packKey !== undefined) refuse("invalid_value", `${packKey} is a pack parameter, not one of the part type's; set it with set_element_values`, [el.id]);
-  if (Object.keys(changes).length === 0 && command.mark === undefined && command.mount === undefined && command.intakes === undefined) refuse("invalid_value", "Nothing to change: give at least one value");
+  for (const k of Object.keys(textReplace)) {
+    if (k in rawValues) refuse("invalid_value", `Pass either values.${k} or textReplace.${k}, not both`, [el.id]);
+  }
+  if (allKeys.length === 0 && command.mark === undefined && command.mount === undefined && command.intakes === undefined) refuse("invalid_value", "Nothing to change: give at least one value");
   const working = draftElements(model.elements);
   const authored: AuthoredWrite[] = [];
   if (command.scope === "type") {
     if (command.mark !== undefined) refuse("invalid_value", "Mark belongs to each part, not its type; change it on the part");
     if (command.mount !== undefined || command.intakes !== undefined) refuse("invalid_value", "Mount and hoods are set on each part, not its type; change them with scope instance");
     const type = el.kind === "part" ? requireKind(reader.get(el.typeId), "part_type") : requireKind(el, "part_type");
+    const changes: Record<string, ParamValue | null> = { ...rawValues };
+    for (const [k, ops] of Object.entries(textReplace)) {
+      const paramDef = type.definition.typeParams.find((p) => p.name === k);
+      const cur = type.definition.typeValues[k] ?? paramDef?.default;
+      if (typeof cur !== "string") {
+        refuse("invalid_value", `${type.definition.typeName} has no text value for type parameter ${k} to patch`, [type.id]);
+      }
+      changes[k] = applyTextReplaces(cur, ops, `${type.definition.typeName}.${k}`, [type.id]);
+    }
     const typeValues = mergeValues(type.definition.typeValues, changes);
     const known = new Set(type.definition.typeParams.map((p) => p.name));
+    let typeParams = type.definition.typeParams;
     for (const name of Object.keys(changes)) {
       if (!known.has(name)) {
         const isInstance = type.definition.instanceParams.some((p) => p.name === name);
-        refuse("invalid_value", isInstance ? `${name} is set on each part, not on the type` : `${type.definition.typeName} has no type parameter ${name}`, [type.id]);
+        if (isInstance) refuse("invalid_value", `${name} is set on each part, not on the type`, [type.id]);
+        const value = changes[name];
+        if (value === null || value === undefined) continue;
+        const added = peerTypeParamDef(model.elements, type.definition.category, name, value) ?? inferredTypeParamDef(name, value);
+        typeParams = [...typeParams, added];
+        known.add(name);
       }
     }
-    const definition = { ...type.definition, typeValues };
-    const first = partTypeIssues(definition)[0];
+    const definition = { ...type.definition, ...(typeParams !== type.definition.typeParams ? { typeParams } : {}), typeValues };
+    const first = partTypeIssues(definition, unitSystemOf(model))[0];
     if (first) refuse("invalid_value", `${definition.typeName}: ${first.message}`, [type.id]);
     working[type.id] = { ...type, definition };
     for (const name of Object.keys(changes)) {
@@ -736,6 +873,15 @@ function setParameters(model: ModelState, command: Extract<PartCommand, { type: 
   switch (el.kind) {
     case "part": {
       const type = requireKind(reader.get(el.typeId), "part_type");
+      const changes: Record<string, ParamValue | null> = { ...rawValues };
+      for (const [k, ops] of Object.entries(textReplace)) {
+        const paramDef = type.definition.instanceParams.find((p) => p.name === k);
+        const cur = el.values[k] ?? type.definition.typeValues[k] ?? paramDef?.default;
+        if (typeof cur !== "string") {
+          refuse("invalid_value", `${el.mark || type.definition.typeName} has no text value for parameter ${k} to patch`, [el.id]);
+        }
+        changes[k] = applyTextReplaces(cur, ops, `${el.mark || el.id}.${k}`, [el.id]);
+      }
       const values = mergeValues(el.values, changes);
       const bad = instanceValueIssues(type.definition, values)[0];
       if (bad) refuse("invalid_value", `${el.mark || type.definition.typeName}: ${bad.message}`, [el.id]);
@@ -753,19 +899,22 @@ function setParameters(model: ModelState, command: Extract<PartCommand, { type: 
         next = Object.keys(intakes).length > 0 ? { ...rest, intakes } : rest;
         authored.push({ elementId: el.id, field: "intakes", value: canonicalJson(next.intakes ?? null) });
       }
+      const previousName = fieldText(model.elements, el.id, "name").trim();
       working[el.id] = next;
       for (const name of Object.keys(changes)) {
         const v = values[name];
         if (v !== undefined) authored.push({ elementId: el.id, field: `values.${name}`, value: v });
       }
       if (command.mark !== undefined) authored.push({ elementId: el.id, field: "mark", value: command.mark });
-      return finish(reader, working, [el.id], authored, fieldIntents(authored));
+      const followed = renameBoundScheduleViews(reader, working, el.id, previousName, authored);
+      return finish(reader, working, [el.id, ...followed.ids], authored, fieldIntents(authored), followed.summary.length > 0 ? { summary: followed.summary } : {});
     }
     default: {
       // A kind an add-on owns (a leaf or a unit of the original connected network): its own values and a mark, through the same command as any part.
+      if (Object.keys(textReplace).length > 0) refuse("invalid_value", `${label(el)} has no text parameters to patch here`, [el.id]);
       const row = elementKindTable().row(el.kind);
       if (!row?.values?.length || !("mark" in el) || typeof el.mark !== "string") return refuse("wrong_kind", `${label(el)} has no parameters to set here`, [el.id]);
-      return setKindValues(reader, working, el, row, changes, command.mark, authored);
+      return setKindValues(reader, working, el, row, rawValues, command.mark, authored);
     }
   }
 }
@@ -977,10 +1126,22 @@ function standingSince(history: readonly Changeset[], revision: number): Changes
   return standing;
 }
 
+function changedSettingsKeys(change: Changeset): string[] {
+  if (!change.settings || !change.beforeSettings) return [];
+  const before = new Map(Object.entries(change.beforeSettings));
+  const after = new Map(Object.entries(change.settings));
+  return [...new Set([...before.keys(), ...after.keys()])].filter((key) => {
+    const prior: unknown = before.get(key);
+    const next: unknown = after.get(key);
+    // Pin arrays in the two snapshots may not share identity after storage.
+    return prior !== next && JSON.stringify(prior) !== JSON.stringify(next);
+  });
+}
+
 /**
  * Collaborative undo: apply the inverse of one of your own changes against the
  * current revision. Refused, and nothing changes, when anyone has changed any
- * of the same elements since.
+ * of the same elements or settings since.
  */
 function undo(model: ModelState, command: Extract<PartCommand, { type: "undo" }>, context: CommandContext): ExecuteResult {
   const reader = new TrackedReader(model);
@@ -993,7 +1154,11 @@ function undo(model: ModelState, command: Extract<PartCommand, { type: "undo" }>
   const before = target.before;
   if (!before) refuse("undo_refused", `Revision ${target.revision} was saved before undo was available, so it can't be undone`);
   const affected = new Set(Object.keys(before));
+  const settingsKeys = new Set(changedSettingsKeys(target));
   for (const cs of standingSince(history, target.revision)) {
+    if (settingsKeys.size > 0 && changedSettingsKeys(cs).some((key) => settingsKeys.has(key))) {
+      refuse("undo_refused", `Model settings changed again in revision ${cs.revision}; undo that change first`);
+    }
     const overlap = touchedBy(cs).filter((id) => affected.has(id));
     if (overlap.length === 0) continue;
     const message =
@@ -1048,7 +1213,15 @@ function undo(model: ModelState, command: Extract<PartCommand, { type: "undo" }>
     addedConnections: target.removedConnections ?? [],
   });
   if (result.ok && target.beforeSettings) {
-    return { ...result, model: { ...result.model, settings: target.beforeSettings } };
+    // Older history may only carry the before snapshot. New records restore
+    // only the setting keys this revision changed.
+    const settings = !target.settings ? target.beforeSettings : readModelSettings(Object.fromEntries([
+      ...Object.entries(result.model.settings).filter(([key]) => !settingsKeys.has(key)),
+      ...Object.entries(target.beforeSettings).filter(([key]) => settingsKeys.has(key)),
+    ]));
+    return target.settings && [...settingsKeys].every((key) => key === "unitSystem" || key === "strictProvenance")
+      ? withReportingSettings(result, settings)
+      : { ...result, model: { ...result.model, settings } };
   }
   return result;
 }

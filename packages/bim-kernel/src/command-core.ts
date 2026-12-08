@@ -5,17 +5,18 @@ import { KernelError, type KernelErrorCode, type TrackedReader } from "./model";
 import { recomputeDerivedAfter } from "./derived";
 import { markKnownIssues } from "./network";
 import { canonicalJson } from "./canonical";
-import { checkEdit, type ValidationIssue } from "./validate";
+import { checkEdit, placedPoseIssue, refreshValidationMessages, type ValidationIssue } from "./validate";
 import { documentFieldValue } from "./document-fields";
 import { organizationFieldValue } from "./organization/fields";
 import { lockRefusal, stampNewElements } from "./organization/rules";
 import { carryOrganization } from "./organization/model";
 import { carryClassIndexes } from "./registry/recognition";
 import { carryRevision } from "./revision-carry";
+import { draftElements } from "./store";
 import { serviceFingerprint } from "./connections/links";
 import { authoredShapeField, kindFieldValue, storedField } from "./kinds";
 import { connectorEndsTable } from "./kinds/ends";
-import type { BimElement, Connection, ElementId, ModelState, Profile, RunSize, Vec2 } from "./types";
+import type { BimElement, Connection, ElementId, ModelSettings, ModelState, Profile, RunSize, Vec2 } from "./types";
 import type { SharedCoordinates, SitePoint } from "./site";
 import type { Command } from "./commands";
 
@@ -131,6 +132,8 @@ export function authoredFieldValue(el: BimElement, field: string): AuthoredValue
       return el.kind === "tag" || el.kind === "opening" ? el.offset : undefined;
     case "text":
       return el.kind === "tag" ? el.text : undefined;
+    case "positionId":
+      return el.kind === "part" ? (el.positionId ?? "") : undefined;
     case "offsetMm":
       return el.kind === "part" ? el.offsetMm : undefined;
     case "rotationDeg":
@@ -157,6 +160,8 @@ export function authoredFieldValue(el: BimElement, field: string): AuthoredValue
       return el.kind === "site" ? el.surveyPoint : undefined;
     case "workingAngleDeg":
       return el.kind === "site" ? (el.workingAngleDeg ?? 0) : undefined;
+    case "crs":
+      return el.kind === "site" ? canonicalJson(el.crs ?? null) : undefined;
     case "service":
       return el.kind === "service_link" ? serviceFingerprint(el) : undefined;
     case "catalog":
@@ -251,12 +256,12 @@ export function finish(
   // An element whose only change is its airflow total can't raise an issue: no validation rule reads airflow.
   const airflowOnly = derived.airflowOnlyIds && derived.airflowOnlyIds.length > 0 ? new Set(derived.airflowOnlyIds) : null;
   // They keep their kind too, so carrying the organization index can skip them.
-  const beyondAirflow = airflowOnly ? [...changed].filter((id) => !airflowOnly.has(id)) : [...changed];
-  const check = checkEdit(reader.model, base, derived.model, beyondAirflow, touchedIds);
-  const err = issueError(check.refusal);
+  const checkedIds = airflowOnly ? [...changed].filter((id) => !airflowOnly.has(id)) : [...changed];
+  const check = checkEdit(reader.model, base, derived.model, checkedIds, touchedIds);
+  const err = issueError(check.refusal ?? placedPoseIssue(derived.model, checkedIds));
   if (err) return err;
   markKnownIssues(derived.model, check.open);
-  carryOrganization(reader.model.elements, derived.model.elements, beyondAirflow);
+  carryOrganization(reader.model.elements, derived.model.elements, checkedIds);
   carryClassIndexes(reader.model.elements, derived.model.elements, changed);
   carryRevision(reader.model.elements, derived.model.elements, changed);
   const result: ExecuteOk = {
@@ -275,6 +280,19 @@ export function finish(
   if (derived.model.elements === working) ownedRecords.set(result, working);
   directTouched.set(result, touchedIds);
   return result;
+}
+
+/** Attach reporting-only settings without deriving or editing any records. */
+export function withReportingSettings(result: ExecuteOk, settings: ModelSettings): ExecuteOk {
+  const { model: prior, openIssues: _priorIssues, ...unchanged } = result;
+  // A distinct element record keeps the prior revision's facts (whose words use the prior units).
+  const elements = draftElements(prior.elements);
+  carryRevision(prior.elements, elements, []);
+  const model = { ...prior, elements, settings };
+  const openIssues = refreshValidationMessages(prior, model);
+  const next = { ...unchanged, model, ...(openIssues.length > 0 ? { openIssues } : {}) };
+  const direct = directTouchedIdsOf(result);
+  return direct ? recordDirectTouched(next, direct) : next;
 }
 
 const directTouched = new WeakMap<ExecuteOk, readonly ElementId[]>();

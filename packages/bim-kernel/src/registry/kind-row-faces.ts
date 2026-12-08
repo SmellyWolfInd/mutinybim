@@ -1,8 +1,9 @@
+import type { UnitSystem } from "../display-units";
 import type { ViewCategory } from "../documents";
 import type { SolidRole } from "../drawing/solids";
 import type { Tilt } from "../geometry";
 import type { RunPoint, RunSize } from "../routing/types";
-import type { BimElement, ConnectorRef, Vec2 } from "../types";
+import type { BimElement, ConnectorRef, ElementId, Vec2 } from "../types";
 
 /**
  * Three element kind row faces added in contract 1.10.0, on
@@ -21,11 +22,11 @@ export interface KindSymbol {
   readonly sizeMm?: number;
 }
 
-/** Where a click selects one record, in plan model mm. */
+/** Where a click selects one record, in plan model mm. `background: true` keeps broad terrain/surface hulls behind foreground parts, pipes, and smaller zones (still reachable via Tab cycling). */
 export type KindPickShape =
-  | { readonly form: "segment"; readonly a: Vec2; readonly b: Vec2; readonly halfWidthMm: number }
-  | { readonly form: "point"; readonly at: Vec2; readonly radiusMm: number }
-  | { readonly form: "outline"; readonly points: readonly Vec2[] };
+  | { readonly form: "segment"; readonly a: Vec2; readonly b: Vec2; readonly halfWidthMm: number; readonly background?: boolean }
+  | { readonly form: "point"; readonly at: Vec2; readonly radiusMm: number; readonly background?: boolean }
+  | { readonly form: "outline"; readonly points: readonly Vec2[]; readonly background?: boolean };
 
 /** Plan symbol for one record, or null when it draws no symbol (its shape is drawn instead). */
 export type KindSymbolFace = (el: BimElement, elements: Elements) => KindSymbol | null;
@@ -90,6 +91,8 @@ export type PlanPen = "thin" | "medium" | "wide" | "cut";
 
 export interface PlanGraphicsContext {
   readonly elements: Elements;
+  /** Model display units for automatic labels; omitted by older callers. */
+  readonly unitSystem?: UnitSystem;
   /** The view's scale denominator (100 for 1:100). */
   readonly scale: number;
   readonly levelId: string;
@@ -147,7 +150,49 @@ export type KindSolidShape =
   /** An upright prism over a convex plan outline, from `z0` to `z1`. */
   | { readonly form: "prism"; readonly outline: readonly Vec2[]; readonly z0: number; readonly z1: number; readonly category: ViewCategory; readonly role: KindSolidRole }
   /** Several upright prisms as one body (a wall left in blocks round its openings, a stepped footing). A tilted bottom or top is a sloped plane through `z0` / `z1` (a pitched roof). */
-  | { readonly form: "prisms"; readonly blocks: readonly { readonly outline: readonly Vec2[]; readonly z0: number; readonly z1: number; readonly tilt0?: Tilt; readonly tilt1?: Tilt }[]; readonly category: ViewCategory; readonly role: KindSolidRole };
+  | { readonly form: "prisms"; readonly blocks: readonly { readonly outline: readonly Vec2[]; readonly z0: number; readonly z1: number; readonly tilt0?: Tilt; readonly tilt1?: Tilt }[]; readonly category: ViewCategory; readonly role: KindSolidRole }
+  /** An indexed triangle mesh in world millimetres (`positionsMm`: flat `[x0, y0, z0, ...]`, `indices`: triangle triples). */
+  | { readonly form: "mesh"; readonly positionsMm: readonly number[]; readonly indices: readonly number[]; readonly category: ViewCategory; readonly role: KindSolidRole };
+
+/** Plan bounding box of a queryable surface, in model millimetres. */
+export interface SurfaceBoundsMm {
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+}
+
+/** Local surface gradient at a plan point (rise per unit run along +X and +Y, plus slope magnitude). */
+export interface SurfaceSlope {
+  readonly riseX: number;
+  readonly riseY: number;
+  readonly magnitude: number;
+}
+
+/** Elevation and slope evaluator returned by a kind row's `surfaceQuery` face for one record. */
+export interface SurfaceEvaluator {
+  /** Model elevation at plan point `(x, y)` in mm, or null when outside the surface. */
+  elevationAt(x: number, y: number): number | null;
+  /** Optional local surface slope at `(x, y)`, or null when outside or unavailable. */
+  slopeAt?(x: number, y: number): SurfaceSlope | null;
+  /** Plan bounding box in model mm, for fast spatial rejection. */
+  boundsMm(): SurfaceBoundsMm;
+}
+
+/** One sampled point on a queryable surface. */
+export interface SurfaceSample {
+  readonly elementId: ElementId;
+  readonly kind: string;
+  readonly xMm: number;
+  readonly yMm: number;
+  readonly elevationMm: number;
+  readonly slope?: SurfaceSlope;
+  /** Cumulative distance along the sampled path in mm (present on path samples). */
+  readonly stationMm?: number;
+}
+
+/** Surface query face for one record, or null when the record has no queryable surface. */
+export type KindSurfaceQueryFace = (el: BimElement, elements: Elements) => SurfaceEvaluator | null;
 
 /** How a body shades (`drawing/solids.ts` `SolidRole`): building services, building fabric, or a piece of equipment. */
 export type KindSolidRole = SolidRole;
@@ -195,9 +240,9 @@ export interface KindCreateFace {
 }
 
 /** Problems with the faces on one row (pack conformance), in words. */
-export function kindRowFaceProblems(kind: string, row: { readonly symbol?: unknown; readonly tagText?: unknown; readonly pickShape?: unknown; readonly planGraphics?: unknown; readonly sectionGraphics?: unknown; readonly solid?: unknown; readonly ifcPredefinedType?: unknown; readonly create?: unknown }): string[] {
+export function kindRowFaceProblems(kind: string, row: { readonly symbol?: unknown; readonly tagText?: unknown; readonly pickShape?: unknown; readonly planGraphics?: unknown; readonly sectionGraphics?: unknown; readonly solid?: unknown; readonly surfaceQuery?: unknown; readonly ifcPredefinedType?: unknown; readonly create?: unknown }): string[] {
   const out: string[] = [];
-  for (const face of ["symbol", "tagText", "pickShape", "planGraphics", "sectionGraphics", "solid", "ifcPredefinedType"] as const) {
+  for (const face of ["symbol", "tagText", "pickShape", "planGraphics", "sectionGraphics", "solid", "surfaceQuery", "ifcPredefinedType"] as const) {
     if (row[face] !== undefined && typeof row[face] !== "function") out.push(`element kind ${kind}: ${face} must be a function`);
   }
   if (row.create !== undefined) out.push(...createFaceProblems(kind, row.create));
